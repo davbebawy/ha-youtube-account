@@ -48,6 +48,8 @@ const LIST_LIMIT = 50;
 // how long after that before a play (the app answers before it is ready).
 const OPEN_WAIT_MS = 30000;
 const OPEN_SETTLE_MS = 2000;
+// Overlay actions that go to the YouTube account, not the TV (their own busy scope).
+const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
 // Card widths: the feed turns into a grid, then gains a side column.
 // A landscape phone (about 750 px inside a pop-up) gets both.
 const GRID_MIN_WIDTH = 520;
@@ -110,7 +112,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._config = { layout: "auto", max_age: 900, clean_percent: 90, ...config };
     this._filter = "all";
     this._picked = null;
-    this._busy = null;
+    this._busy = new Set(); // scopes with a call running: "player" (the TV) or "account"
     this._toast = null;
     this._confirm = false;
     this._settings = null; // the open settings panel: { value, saving, error }
@@ -332,8 +334,10 @@ class YouTubeFeedCard extends HTMLElement {
 
   // Actions
 
-  async _call(domain, service, data, done) {
-    this._busy = `${domain}.${service}`;
+  // A call greys out only the buttons of its own scope: a slow TV wake does
+  // not hold Save to Watch Later or Mark watched, which need only the account.
+  async _call(domain, service, data, done, scope = domain === "youtube_account" ? "account" : "player") {
+    this._busy.add(scope);
     this._applyBusy();
     try {
       await this._hass.callService(domain, service, data);
@@ -343,7 +347,7 @@ class YouTubeFeedCard extends HTMLElement {
       this._showToast(err.message || String(err));
       return false;
     } finally {
-      this._busy = null;
+      this._busy.delete(scope);
       this._applyBusy();
     }
   }
@@ -379,11 +383,16 @@ class YouTubeFeedCard extends HTMLElement {
     }
   }
 
-  // Buttons marked data-busy wait while a call runs; set in place, no redraw.
+  // Buttons marked data-busy="<scope>" wait while a call of that scope runs;
+  // set in place, no redraw.
   _applyBusy() {
     this.shadowRoot?.querySelectorAll("[data-busy]").forEach((el) => {
-      el.disabled = !!this._busy;
+      el.disabled = this._busy.has(el.dataset.busy);
     });
+  }
+
+  _busyAttr(scope) {
+    return `data-busy="${scope}" ${this._busy.has(scope) ? "disabled" : ""}`;
   }
 
   // Through the account, which turns a Mix or playlist into its videos.
@@ -471,7 +480,7 @@ class YouTubeFeedCard extends HTMLElement {
     const handle = ev.target.closest?.("[data-drag]");
     const row = handle?.closest("[data-drag-id]");
     const list = row?.parentElement;
-    if (!row || !list?.dataset.dragList || this._busy) return;
+    if (!row || !list?.dataset.dragList || this._busy.size) return;
     ev.preventDefault();
     const drag = { target: null, before: false };
     row.classList.add("dragging");
@@ -873,7 +882,7 @@ class YouTubeFeedCard extends HTMLElement {
         <div class="sub">${signedIn ? esc(status) : '<span class="warn">Signed out. Settings &gt; Repairs &gt; sign in again.</span>'}</div>
       </div>
       ${settings}
-      <button class="icon" data-act="refresh" aria-label="Refresh feed" data-tip="Read the feed now" data-busy ${this._busy ? "disabled" : ""}>${ICON.refresh}</button>
+      <button class="icon" data-act="refresh" aria-label="Refresh feed" data-tip="Read the feed now" ${this._busyAttr("account")}>${ICON.refresh}</button>
     </div>`;
   }
 
@@ -901,7 +910,7 @@ class YouTubeFeedCard extends HTMLElement {
     const all = this._items().length;
     const done = this._finished().length;
     const pct = this._config.clean_percent;
-    const busy = `data-busy ${this._busy ? "disabled" : ""}`;
+    const busy = this._busyAttr("account");
     if (this._confirm && done) {
       return `<div class="hint row clean">
         <span>Remove ${done} ${done === 1 ? "video" : "videos"} watched ${pct}% or more from Watch Later?</span>
@@ -921,7 +930,7 @@ class YouTubeFeedCard extends HTMLElement {
       .filter((i) => later || this._filter === "all" || i.kind === this._filter)
       .filter((i) => !off.has(i.id));
     const more = !later && this._state(this._config.feed || DEFAULT_FEED)?.attributes?.more
-      ? `<button class="act more" data-act="more" data-busy ${this._busy ? "disabled" : ""}>More videos</button>`
+      ? `<button class="act more" data-act="more" ${this._busyAttr("account")}>More videos</button>`
       : "";
     if (!items.length) {
       const unread = later && this._state(this._watchLaterId())?.state === "unknown";
@@ -953,7 +962,7 @@ class YouTubeFeedCard extends HTMLElement {
   // whole row on a phone). Each icon's label says what it does.
   _overlay(i) {
     const btn = (act, icon, label, primary = false, id = i.id) =>
-      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" data-busy ${this._busy ? "disabled" : ""}>${icon}</button>`;
+      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${this._busyAttr(ACCOUNT_ACTS.has(act) ? "account" : "player")}>${icon}</button>`;
     const here = `<a class="ov-btn" href="${esc(this._hereUrl(i.url))}" target="_blank" rel="noopener" aria-label="Play on this device" data-tip="Play on this device">${ICON.here}</a>`;
     let buttons;
     if (i.kind === "video") {
@@ -1012,7 +1021,7 @@ class YouTubeFeedCard extends HTMLElement {
         <img src="https://i.ytimg.com/vi/${encodeURIComponent(vid)}/mqdefault.jpg" alt="" loading="lazy">
         <div class="q-meta"><div class="q-name">${esc(i.summary || vid)}</div><div class="muted">${now ? "Now playing" : esc(channel)}</div></div>
         ${now ? "" : `<button class="q-btn drag" data-drag aria-label="Drag to move" data-tip="Drag to move">${ICON.drag}</button>`}
-        ${now ? "" : `<button class="q-btn" data-act="unqueue" data-id="${esc(i.uid)}" aria-label="Remove from the queue" data-tip="Remove from the queue" data-busy ${this._busy ? "disabled" : ""}>${ICON.remove}</button>`}
+        ${now ? "" : `<button class="q-btn" data-act="unqueue" data-id="${esc(i.uid)}" aria-label="Remove from the queue" data-tip="Remove from the queue" ${this._busyAttr("player")}>${ICON.remove}</button>`}
       </div>`;
     }).join("");
     return `<div class="block"><div class="cap">Queue on ${esc(this._playerName(this._targetPlayer()))} &middot; ${up} up next</div><div class="queue" data-drag-list="queue">${rows}</div></div>`;

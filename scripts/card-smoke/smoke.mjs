@@ -253,5 +253,36 @@ assert.deepEqual(oc[0], ["script", "apple_tv_launch_app", { source: "YouTube" }]
 await new Promise((res) => setTimeout(res, 2500));
 assert.deepEqual(oc.at(-1), ["youtube_account", "play", { entity_id: P, media: "v1", enqueue: "play" }]);
 c3.remove();
+
+// Busy scopes: a slow TV call (the wake) greys out only the player buttons;
+// Save to Watch Later and Mark watched go to the account and stay usable.
+const hold = {};
+const bhass = { ...hass(10, "9"), callService: (d) => new Promise((res) => { hold[d] = res; }) };
+const c4 = document.createElement("youtube-feed-card");
+Object.defineProperty(c4, "clientWidth", { get: () => 900 });
+c4.setConfig({});
+document.body.appendChild(c4);
+c4.hass = bhass;
+const r4 = c4.shadowRoot;
+const dis = (act) => r4.querySelector(`[data-act="${act}"]`).disabled;
+c4._pick("v1");
+c4._call("script", "apple_tv_launch_app", { source: "YouTube" });
+assert.equal(dis("play"), true, "Play usable while the TV wakes");
+assert.equal(dis("save"), false, "Save to Watch Later greyed out by a TV call");
+assert.equal(dis("watched"), false, "Mark watched greyed out by a TV call");
+c4._render();
+c4._pick("v1");
+assert.equal(dis("save"), false, "Save greyed out after a redraw");
+assert.equal(dis("play"), true, "Play usable after a redraw");
+c4._call("youtube_account", "mark_watched", { video: "v1" });
+assert.equal(dis("watched"), true, "Mark watched usable during its own call");
+hold.script();
+await settle();
+assert.equal(dis("play"), false, "Play still greyed out after the TV call ended");
+assert.equal(dis("watched"), true, "account call cleared by the TV call");
+hold.youtube_account();
+await settle();
+assert.equal(dis("watched"), false);
+c4.remove();
 console.log("card smoke: ok");
 process.exit(0);
