@@ -55,7 +55,7 @@ The feed and Watch Later are read when asked (the button, `youtube_account.refre
 | A Mix | `playlist` | its first 25 video ids, comma separated | `list_id`: the Mix id, so the TV keeps the Mix going |
 | A playlist | `playlist` | its first 50 video ids, comma separated | |
 
-`enqueue` is passed as given. Resume and moving a video between TVs are YouTube on TV actions (`youtube_on_tv.resume`, `youtube_on_tv.transfer`), as is the last watched sensor.
+Played now (not `next` or `add`), a known video, or the first one of a list, carries `extra.position`: 0 when unwatched or watched past 95%, else its exact resume second (the tile's `watchEndpoint.startTimeSeconds`; the red bar's percent when that is missing), or where a TV has it now or stopped it since the last read. No position is sent for a Mix, a live stream, or a video whose place is not known: a list then starts at 0, a single video where the TV decides. `media` also takes a comma list of video ids. `enqueue` is passed as given. Resume and moving a video between TVs are YouTube on TV actions (`youtube_on_tv.resume`, `youtube_on_tv.transfer`), as is the last watched sensor.
 
 ## Media source
 

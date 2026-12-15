@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -14,6 +14,7 @@ from homeassistant.core import (
     Event,
     EventStateChangedData,
     HomeAssistant,
+    State,
     callback,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
@@ -47,6 +48,8 @@ if TYPE_CHECKING:
     from . import YouTubeAccountConfigEntry
 
 
+# How much earlier than its player a TV's record of a stop may be written.
+TV_STOP_MARGIN = timedelta(seconds=5)
 # The last read, kept on disk so a restart need not read YouTube again.
 CACHE_VERSION = 1
 
@@ -97,6 +100,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         # Videos marked watched here; later reads leave them out too, in case
         # YouTube keeps them in the feed for a while.
         self._watched: set[str] = set()
+        # When a TV last left a video whose place in the lists is older than that.
+        self._played: dict[str, datetime] = {}
         self._cache = cache_store(hass, entry.entry_id)
         self.async_add_listener(self._save_cache)
 
@@ -127,6 +132,11 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             or dt_util.utcnow() - state.updated_at >= self.min_refresh
         ):
             return False
+        self._played = {
+            video_id: left
+            for video_id, value in (stored.get("played") or {}).items()
+            if (left := dt_util.parse_datetime(value)) is not None
+        }
         self.async_set_updated_data(state)
         return True
 
@@ -142,6 +152,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             if data.watch_later is None
             else [asdict(i) for i in data.watch_later],
             "more": data.more,
+            "played": {v: left.isoformat() for v, left in self._played.items()},
         }
 
     @callback
@@ -182,8 +193,12 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
                 youtube.fetch_watch_later, refreshed
             )
             watch_later = tuple(later)
+            self._played.clear()
         except youtube.YouTubeError as err:
             LOGGER.warning("Error reading Watch Later: %s", err)
+            # The old list stays, so its places stay old too.
+            kept = {item.id for item in watch_later or ()}
+            self._played = {v: at for v, at in self._played.items() if v in kept}
         self._set_signed_in(True)
         self._store_cookies(refreshed)
         return FeedState(
@@ -314,6 +329,10 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         def changed(event: Event[EventStateChangedData]) -> None:
             nonlocal timer
             old, new = event.data["old_state"], event.data["new_state"]
+            left = old.attributes.get("media_content_id") if old else None
+            if left and (new is None or new.attributes.get("media_content_id") != left):
+                self._played[left] = dt_util.utcnow()
+                self._save_cache()
             if old is None or old.state not in ("playing", "paused"):
                 return
             video = old.attributes.get("media_content_id")
@@ -346,6 +365,84 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
 
         return stop
 
+    @callback
+    def async_start_at(self, video_id: str) -> int | None:
+        """Return the second to play a video from, None when not known.
+
+        From the last read of Watch Later or the home feed, or from where a TV
+        stopped it since then: the lists only learn that at their next read.
+        """
+        data = self.data
+        if data is None:
+            return None
+        item = next(
+            (i for i in (*(data.watch_later or ()), *data.items) if i.id == video_id),
+            None,
+        )
+        # A live stream has no length; it starts where the TV decides.
+        if item is not None and item.duration is None:
+            return None
+        if (tv := self._open_on_tv(video_id)) is not None:
+            return self._tv_place(tv.attributes, "media_position", "media_duration", tv)
+        left = self._played.get(video_id)
+        since = data.updated_at
+        if left is not None:
+            # The TV's own record of the stop is written at the same moment.
+            since = left - TV_STOP_MARGIN
+        if (stopped := self._tv_stop(video_id, since)) is not None:
+            return self._tv_place(stopped.attributes, "position", "duration")
+        if item is None or left is not None:
+            return None
+        return youtube.start_at(item)
+
+    def _tv_states(self, domain: str, key: str, video_id: str) -> list[State]:
+        """Return the TVs' entities of a domain that show the video under key."""
+        states = [
+            self.hass.states.get(entity.entity_id)
+            for entity in er.async_get(self.hass).entities.values()
+            if entity.platform == TV_PLATFORM and entity.domain == domain
+        ]
+        return [
+            s for s in states if s is not None and s.attributes.get(key) == video_id
+        ]
+
+    def _open_on_tv(self, video_id: str) -> State | None:
+        """Return the player that has the video open, the playing one first."""
+        players = self._tv_states("media_player", "media_content_id", video_id)
+        return min(players, key=lambda s: s.state != "playing", default=None)
+
+    def _tv_stop(self, video_id: str, since: datetime | None) -> State | None:
+        """Return the last record of a TV stopping the video, if after since."""
+        stops = [
+            (at, state)
+            for state in self._tv_states("sensor", "video_id", video_id)
+            if (at := dt_util.parse_datetime(str(state.attributes.get("stopped_at"))))
+            and (since is None or at > since)
+        ]
+        return max(stops, key=lambda stop: stop[0])[1] if stops else None
+
+    @staticmethod
+    def _tv_place(
+        attributes: Mapping[str, Any],
+        position_key: str,
+        duration_key: str,
+        playing: State | None = None,
+    ) -> int | None:
+        """Return the second a TV reports: 0 past the end mark, None unknown.
+
+        A TV reports no position, or 0, during an ad.
+        """
+        position = attributes.get(position_key)
+        if not position:
+            return None
+        at = attributes.get("media_position_updated_at")
+        if playing and playing.state == "playing" and isinstance(at, datetime):
+            position += max((dt_util.utcnow() - at).total_seconds(), 0)
+        duration = attributes.get(duration_key)
+        if duration and position * 100 > duration * youtube.FINISHED_PERCENT:
+            return 0
+        return round(position)
+
     def _in_watch_later(self, video_id: str) -> bool:
         later = self.data.watch_later if self.data else None
         return any(item.id == video_id for item in later or ())
@@ -367,6 +464,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         except HomeAssistantError as err:
             LOGGER.warning("Error reading Watch Later: %s", err)
             return
+        for item in items:
+            self._played.pop(item.id, None)
         if self.data is not None:
             self.async_set_updated_data(replace(self.data, watch_later=tuple(items)))
 

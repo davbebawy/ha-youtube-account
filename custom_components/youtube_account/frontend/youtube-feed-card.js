@@ -441,7 +441,7 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   // A Watch Later video plays with the videos below it queued, in list order.
-  // The list goes straight to the player as one playlist (one setPlaylist).
+  // The account sends them as one list, the first from where it was left.
   async _playLater(id) {
     const later = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id);
     const from = later.indexOf(id);
@@ -451,10 +451,11 @@ class YouTubeFeedCard extends HTMLElement {
     if (!target) return this._showToast("No YouTube on TV player found");
     this._picked = null;
     await this._send(target, true, () => this._call(
-      "media_player",
-      "play_media",
-      { entity_id: target.entity, media_content_type: "playlist", media_content_id: ids.join(","), enqueue: "play" },
+      "youtube_account",
+      "play",
+      { entity_id: target.entity, media: ids.join(","), enqueue: "play" },
       `Playing, ${ids.length - 1} more from Watch Later queued on ${this._playerName(target)}`,
+      "player",
     ));
   }
 

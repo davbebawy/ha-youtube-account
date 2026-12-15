@@ -61,6 +61,10 @@ class SignedOut(YouTubeError):
     """YouTube no longer accepts the account's cookies."""
 
 
+# Watched past this, a video counts as finished and plays from its start.
+FINISHED_PERCENT = 95
+
+
 @dataclass(frozen=True, slots=True)
 class FeedItem:
     """One entry of the home feed.
@@ -82,6 +86,8 @@ class FeedItem:
     details: str | None = None
     # The red bar under the thumbnail: how much was watched, 0 to 100.
     percent: int = 0
+    # Where YouTube resumes it, in seconds; None without progress.
+    start: int | None = None
 
     @property
     def url(self) -> str:
@@ -110,6 +116,8 @@ class WatchLaterItem:
     percent: int
     set_id: str | None
     details: str | None = None
+    # Where YouTube resumes it, in seconds; None without progress.
+    start: int | None = None
 
     def as_dict(self) -> dict[str, Any]:
         """Return the item for a state attribute."""
@@ -119,10 +127,27 @@ class WatchLaterItem:
             "channel": self.channel,
             "duration": self.duration,
             "percent": self.percent,
+            "start": self.start,
             "details": self.details,
             "thumbnail": THUMBNAIL_URL.format(video_id=self.id),
             "url": WATCH_URL.format(video_id=self.id),
         }
+
+
+def start_at(item: FeedItem | WatchLaterItem) -> int:
+    """Return the second to play a video from: 0 unwatched or finished."""
+    if not 0 < item.percent <= FINISHED_PERCENT:
+        return 0
+    if item.start is not None:
+        return item.start
+    # No exact second on the tile: the red bar, a whole percent.
+    return (item.duration or 0) * item.percent // 100
+
+
+def _start(watch: dict[str, Any] | None) -> int | None:
+    """Return a tile's resume second from its watchEndpoint."""
+    value = str((watch or {}).get("startTimeSeconds") or "")
+    return int(value) if value.isdigit() else None
 
 
 def mix_seed(list_id: str) -> str | None:
@@ -484,6 +509,7 @@ def _watch_later_item(video: dict[str, Any]) -> WatchLaterItem | None:
         details=_details(
             [p.strip() for p in (_text(video.get("videoInfo")) or "").split("\u2022")]
         ),
+        start=_start((video.get("navigationEndpoint") or {}).get("watchEndpoint")),
     )
 
 
@@ -701,6 +727,7 @@ def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
         live=live,
         details=_details(parts[1:]),
         percent=percent,
+        start=_start(watch),
     )
 
 

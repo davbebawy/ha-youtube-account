@@ -68,7 +68,7 @@ assert.deepEqual(calls.at(-1), ["youtube_account", "remove_from_watch_later", { 
 card._pick("b");
 click(r.querySelector('[data-act="play"]'));
 await settle();
-assert.deepEqual(calls.at(-1), ["media_player", "play_media", { entity_id: P, media_content_type: "playlist", media_content_id: "b,c", enqueue: "play" }]);
+assert.deepEqual(calls.at(-1), ["youtube_account", "play", { entity_id: P, media: "b,c", enqueue: "play" }]);
 // The last video has nothing below it: a plain play.
 card._pick("c");
 click(r.querySelector('.thumb[data-id="c"]').closest(".item").querySelector('[data-act="play"]'));
@@ -271,7 +271,7 @@ c3._playLater("b");
 await settle();
 assert.equal(c3._busy.has("player"), true, "list play not held while YouTube opens");
 await new Promise((res) => setTimeout(res, 2500));
-assert.equal(oc.at(-1)[1], "play_media");
+assert.deepEqual(oc.at(-1), ["youtube_account", "play", { entity_id: P, media: "b,c", enqueue: "play" }]);
 assert.equal(c3._busy.size, 0, "list play never freed");
 // A card edit during a play keeps its hold, so the end of the play frees it.
 const cfg3 = c3._config;

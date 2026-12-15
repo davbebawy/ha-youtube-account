@@ -354,11 +354,32 @@ def test_fetch_watch_later(web) -> None:
         "channel": "Chan",
         "duration": 600,
         "percent": 100,
+        "start": None,
         "details": "117K views \u2022 3w ago",
         "thumbnail": f"https://i.ytimg.com/vi/{A}/hqdefault.jpg",
         "url": f"https://www.youtube.com/watch?v={A}",
     }
     assert refreshed.endswith("# refreshed\n")
+
+
+def test_start_second_of_a_tile() -> None:
+    """Both tile shapes carry the exact resume second in their watchEndpoint."""
+    later = _wl_video(A, 54)["playlistVideoRenderer"]
+    later["navigationEndpoint"] = {"watchEndpoint": {"startTimeSeconds": 551}}
+    assert youtube._watch_later_item(later).start == 551
+    assert (
+        youtube._watch_later_item(_wl_video(B)["playlistVideoRenderer"]).start is None
+    )
+    tile = _lockup(
+        "LOCKUP_CONTENT_TYPE_VIDEO",
+        A,
+        {"watchEndpoint": {"videoId": A, "startTimeSeconds": 1217}},
+        "T",
+        ["Chan"],
+        [_bottom([("46:28", "THUMBNAIL_OVERLAY_BADGE_STYLE_DEFAULT")], 43)],
+    )
+    item = youtube._feed_item(tile["lockupViewModel"])
+    assert (item.start, youtube.start_at(item)) == (1217, 1217)
 
 
 def test_fetch_watch_later_signed_out(web) -> None:

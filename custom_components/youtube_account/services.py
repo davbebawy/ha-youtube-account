@@ -48,6 +48,8 @@ ATTR_MIN_PERCENT = "min_percent"
 # What a YouTube on TV player takes with a list: the TV's id for it, so a
 # Mix keeps going after the videos sent.
 EXTRA_LIST_ID = "list_id"
+# The second the first video starts from.
+EXTRA_POSITION = "position"
 
 PLAY_SCHEMA = vol.Schema(
     {
@@ -155,6 +157,12 @@ async def async_play_data(
 ) -> dict[str, Any]:
     """Return the play_media data for a video, Mix or playlist id or link.
 
+    A comma list of video ids goes as one list. Played now, a video or a
+    list's first video starts where the account left it: at 0 unwatched or
+    finished, else at its resume point. No position is sent for a Mix, or when
+    the account does not know it: a list then starts at 0, a video where the TV
+    decides.
+
     A list is sent as its first videos (25 of a Mix, 50 of a playlist), read
     signed in when the account is set up, so a Mix is the account's own and
     Watch Later opens. A Mix also carries its id, so the TV keeps it going.
@@ -162,10 +170,24 @@ async def async_play_data(
     data: dict[str, Any] = {}
     if enqueue is not None:
         data[ATTR_MEDIA_ENQUEUE] = enqueue
+    account = async_get_account(hass)
+
+    def start_from(video_id: str) -> None:
+        if enqueue in (MediaPlayerEnqueue.ADD, MediaPlayerEnqueue.NEXT):
+            return
+        if account is None or (at := account.async_start_at(video_id)) is None:
+            return
+        data[ATTR_MEDIA_EXTRA] = {EXTRA_POSITION: at}
+
+    if "," in media:
+        ids = [_video_id(part.strip()) for part in media.split(",")]
+        data[ATTR_MEDIA_CONTENT_TYPE] = MediaType.PLAYLIST
+        data[ATTR_MEDIA_CONTENT_ID] = ",".join(ids)
+        start_from(ids[0])
+        return data
     if (list_id := youtube.parse_list_id(media)) is not None:
         mix = list_id.startswith("RD")
         limit = MIX_LIMIT if mix else PLAYLIST_LIMIT
-        account = async_get_account(hass)
         if account is not None:
             videos = await account.async_expand(list_id, limit)
         else:
@@ -174,9 +196,12 @@ async def async_play_data(
         data[ATTR_MEDIA_CONTENT_ID] = ",".join(video_id for video_id, _, _ in videos)
         if mix:
             data[ATTR_MEDIA_EXTRA] = {EXTRA_LIST_ID: list_id}
+        elif videos:
+            start_from(videos[0][0])
         return data
     data[ATTR_MEDIA_CONTENT_TYPE] = MediaType.VIDEO
     data[ATTR_MEDIA_CONTENT_ID] = _video_id(media)
+    start_from(data[ATTR_MEDIA_CONTENT_ID])
     return data
 
 
