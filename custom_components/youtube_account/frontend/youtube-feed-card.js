@@ -674,6 +674,9 @@ class YouTubeFeedCard extends HTMLElement {
         this._pick(null);
         this._call("youtube_account", "remove_from_watch_later", { videos: [id] }, "Removed from Watch Later");
         break;
+      case "later-next":
+        this._laterNext();
+        break;
       case "clean":
         this._confirm = true;
         this._renderClean();
@@ -783,6 +786,34 @@ class YouTubeFeedCard extends HTMLElement {
 
   _finished() {
     return this._items().filter((i) => i.later && i.percent >= this._config.clean_percent);
+  }
+
+  // Watch Later videos not finished and not on the player already, in list order.
+  _unfinished(playing) {
+    // An idle TV keeps its old queue, which a fresh start replaces.
+    const queued = new Set((playing ? this._queue?.items || [] : [])
+      .filter((i) => i.status !== "completed").map((i) => String(i.uid).split("~")[0]));
+    return (this._state(this._watchLaterId())?.attributes?.items || [])
+      .filter((i) => i.percent < this._config.clean_percent && i.id !== playing && !queued.has(i.id))
+      .map((i) => i.id).slice(0, LIST_LIMIT);
+  }
+
+  // Watch Later goes on after the playing video; with nothing playing, it starts.
+  _laterNext() {
+    const target = this._targetPlayer();
+    if (!target) return this._showToast("No YouTube on TV player found");
+    const s = this._state(target.entity);
+    const playing = ["playing", "paused", "buffering"].includes(s?.state) ? s.attributes.media_content_id : null;
+    const ids = this._unfinished(playing);
+    if (!ids.length) return this._showToast("No unfinished Watch Later videos left to queue");
+    const count = `${ids.length} ${ids.length === 1 ? "video" : "videos"}`;
+    this._send(target, !playing, () => this._call(
+      "youtube_account",
+      "play",
+      { entity_id: target.entity, media: ids.join(","), enqueue: playing ? "next" : "play" },
+      playing ? `${count} from Watch Later next on ${this._playerName(target)}` : `Playing ${count} from Watch Later on ${this._playerName(target)}`,
+      "player",
+    ));
   }
 
   // Rendering
@@ -957,6 +988,7 @@ class YouTubeFeedCard extends HTMLElement {
     }
     return `<div class="row clean">
       <span class="muted">${all} ${all === 1 ? "video" : "videos"}, ${done} watched ${pct}% or more</span>
+      ${all > done ? `<button class="act fit" data-act="later-next" data-tip="Queue the unfinished videos after the one playing" ${this._busyAttr("player")}>Play unfinished next</button>` : ""}
       ${done ? `<button class="act fit" data-act="clean" ${busy}>Clean up ${pct}%</button>` : ""}
     </div>`;
   }
