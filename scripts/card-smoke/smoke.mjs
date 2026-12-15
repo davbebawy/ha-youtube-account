@@ -64,13 +64,16 @@ assert.match(r.querySelector(".clean").textContent, /Remove 2 videos watched 90%
 click(r.querySelector('[data-act="clean-yes"]'));
 await settle();
 assert.deepEqual(calls.at(-1), ["youtube_account", "remove_from_watch_later", { videos: ["a", "c"] }]);
-// Play unfinished next: only b is under 90%; after the playing video.
+// Watch Later next, in Now playing: only b is under 90%; after the playing video.
 card._render();
-click(r.querySelector('[data-act="later-next"]'));
+assert.equal(r.querySelectorAll('[data-act="later-next"]').length, 1);
+assert.equal(r.querySelector('.live-np [data-act="later-next"]').textContent, "Watch Later next (1)");
+click(r.querySelector('.live-np [data-act="later-next"]'));
 await settle();
 assert.deepEqual(calls.at(-1), ["youtube_account", "play", { entity_id: P, media: "b", enqueue: "next" }]);
 // Already playing, or waiting in the queue: not sent again. Played before: sent.
 assert.deepEqual(card._unfinished("b"), []);
+assert.equal(card._laterButton("b"), "", "button with nothing to send");
 const q0 = card._queue;
 card._queue = { id: "q", items: [{ uid: "b", status: "needs_action" }] };
 assert.deepEqual(card._unfinished("v1"), []);
@@ -81,8 +84,10 @@ card._queue = q0;
 const was = card._hass;
 card._hass = { ...was, states: { ...was.states, [P]: st("idle", {}, "x") } };
 card._queue = { id: "q", items: [{ uid: "b", status: "needs_action" }] }; // left over
+assert.match(card._nowPlaying(), /data-act="later-next"[^]*Play Watch Later \(1\)/);
 card._laterNext();
 card._queue = q0;
+assert.match(card._offHint({ entity: P, open: {} }), /Play Watch Later \(1\)/, "no one-tap start while YouTube is closed");
 await settle();
 assert.deepEqual(calls.at(-1), ["youtube_account", "play", { entity_id: P, media: "b", enqueue: "play" }]);
 card._hass = was;

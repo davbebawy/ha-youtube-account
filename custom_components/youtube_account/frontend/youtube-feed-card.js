@@ -798,6 +798,13 @@ class YouTubeFeedCard extends HTMLElement {
       .map((i) => i.id).slice(0, LIST_LIMIT);
   }
 
+  // In Now playing: hidden when there is nothing left to send.
+  _laterButton(playing) {
+    const n = this._unfinished(playing).length;
+    if (!n) return "";
+    return `<button class="act ${playing ? "" : "primary fit"}" data-act="later-next" data-tip="${playing ? "Queue your unfinished Watch Later videos after this one" : "Play your unfinished Watch Later videos"}" ${this._busyAttr("player")}>${playing ? "Watch Later next" : "Play Watch Later"} (${n})</button>`;
+  }
+
   // Watch Later goes on after the playing video; with nothing playing, it starts.
   _laterNext() {
     const target = this._targetPlayer();
@@ -958,7 +965,7 @@ class YouTubeFeedCard extends HTMLElement {
   _offHint(player) {
     const name = esc(this._playerName(player));
     if (player.open) {
-      return `<div class="hint">YouTube is closed on ${name}. <button class="link" data-act="open" data-player="${esc(player.entity)}" ${this._busyAttr("player")}>Open YouTube</button> first, then pick a video.</div>`;
+      return `<div class="hint">YouTube is closed on ${name}. <button class="link" data-act="open" data-player="${esc(player.entity)}" ${this._busyAttr("player")}>Open YouTube</button> first, then pick a video.</div>${this._laterButton(null)}`;
     }
     return `<div class="hint">YouTube is closed on ${name}. Open it on the TV first.</div>`;
   }
@@ -988,7 +995,6 @@ class YouTubeFeedCard extends HTMLElement {
     }
     return `<div class="row clean">
       <span class="muted">${all} ${all === 1 ? "video" : "videos"}, ${done} watched ${pct}% or more</span>
-      ${all > done ? `<button class="act fit" data-act="later-next" data-tip="Queue the unfinished videos after the one playing" ${this._busyAttr("player")}>Play unfinished next</button>` : ""}
       ${done ? `<button class="act fit" data-act="clean" ${busy}>Clean up ${pct}%</button>` : ""}
     </div>`;
   }
@@ -1118,7 +1124,7 @@ class YouTubeFeedCard extends HTMLElement {
     if (!s || ["off", "unavailable", "unknown"].includes(s.state)) {
       panel = this._offHint(p);
     } else if (s.state === "idle" || !a.media_content_id) {
-      panel = `<div class="panel row"><span class="strong">${name}</span><span class="muted">Nothing playing</span></div>`;
+      panel = `<div class="panel row"><span class="strong">${name}</span><span class="muted">Nothing playing</span>${this._laterButton(null)}</div>`;
     } else {
       const others = players.filter((o) => o.entity !== p.entity);
       panel = `<div class="panel" data-np="${esc(p.entity)}">
@@ -1126,7 +1132,7 @@ class YouTubeFeedCard extends HTMLElement {
         <div class="name">${esc(a.media_title || a.media_content_id)}</div>
         <div class="bar"><span class="np-fill"></span><span></span></div>
         <div class="muted mono np-time"></div>
-        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}
+        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}${this._laterButton(a.media_content_id)}
           <a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>
       </div>`;
     }
