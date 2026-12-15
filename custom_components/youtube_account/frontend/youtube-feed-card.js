@@ -798,11 +798,19 @@ class YouTubeFeedCard extends HTMLElement {
       .map((i) => i.id).slice(0, LIST_LIMIT);
   }
 
-  // In Now playing: hidden when there is nothing left to send.
+  // The TV whose queue new Watch Later videos join by themselves.
+  _following() {
+    return this._state(this._watchLaterId())?.attributes?.following || null;
+  }
+
+  // In Now playing: a switch while a video plays, else a start (hidden with nothing to play).
   _laterButton(playing) {
     const n = this._unfinished(playing).length;
-    if (!n) return "";
-    return `<button class="act ${playing ? "" : "primary fit"}" data-act="later-next" data-tip="${playing ? "Queue your unfinished Watch Later videos after this one" : "Play your unfinished Watch Later videos"}" ${this._busyAttr("player")}>${playing ? "Watch Later next" : "Play Watch Later"} (${n})</button>`;
+    if (playing && this._following() === this._targetPlayer()?.entity) {
+      return `<button class="act primary" data-act="later-next" aria-pressed="true" data-tip="On: videos you save to Watch Later join the end of the queue. Tap to stop." ${this._busyAttr("player")}>Watch Later: on</button>`;
+    }
+    if (!n && !playing) return "";
+    return `<button class="act ${playing ? "" : "primary fit"}" data-act="later-next" data-tip="${playing ? "Queue your unfinished Watch Later videos after this one, and new ones as you save them" : "Play your unfinished Watch Later videos"}" ${this._busyAttr("player")}>${playing ? "Watch Later next" : "Play Watch Later"}${n ? ` (${n})` : ""}</button>`;
   }
 
   // Watch Later goes on after the playing video; with nothing playing, it starts.
@@ -811,16 +819,31 @@ class YouTubeFeedCard extends HTMLElement {
     if (!target) return this._showToast("No YouTube on TV player found");
     const s = this._state(target.entity);
     const playing = ["playing", "paused", "buffering"].includes(s?.state) ? s.attributes.media_content_id : null;
-    const ids = this._unfinished(playing);
-    if (!ids.length) return this._showToast("No unfinished Watch Later videos left to queue");
-    const count = `${ids.length} ${ids.length === 1 ? "video" : "videos"}`;
-    this._send(target, !playing, () => this._call(
+    const follow = (on) => this._call("youtube_account", "follow_watch_later", { entity_id: target.entity, follow: on }, null, "player");
+    if (playing && this._following() === target.entity) {
+      follow(false).then((done) => done && this._showToast("Stopped following Watch Later. The queue stays."));
+      return;
+    }
+    if (!playing && !this._unfinished(null).length) return this._showToast("No unfinished Watch Later videos to play");
+    // Followed first: a video saved while the play is on its way joins too.
+    const play = (ids, count) => this._call(
       "youtube_account",
       "play",
       { entity_id: target.entity, media: ids.join(","), enqueue: playing ? "next" : "play" },
       playing ? `${count} from Watch Later next on ${this._playerName(target)}` : `Playing ${count} from Watch Later on ${this._playerName(target)}`,
       "player",
-    ));
+    );
+    this._send(target, !playing, async () => {
+      // Picked now, not at the tap: YouTube may have taken a while to open.
+      const ids = this._unfinished(playing);
+      if (!(await follow(true))) return false;
+      if (!ids.length) return this._showToast("On: videos you save to Watch Later join the queue");
+      if (await play(ids, `${ids.length} ${ids.length === 1 ? "video" : "videos"}`)) return true;
+      const why = this._toast;
+      await follow(false);
+      this._showToast(why);
+      return false;
+    });
   }
 
   // Rendering

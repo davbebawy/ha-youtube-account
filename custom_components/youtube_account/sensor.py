@@ -88,4 +88,8 @@ class YouTubeWatchLaterSensor(YouTubeAccountEntity, SensorEntity):
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return the videos, in list order."""
         items = self.coordinator.data.watch_later or ()
-        return {"items": [item.as_dict() for item in items]}
+        return {
+            "items": [item.as_dict() for item in items],
+            # The TV whose queue new videos join.
+            "following": self.coordinator.follow.tv,
+        }

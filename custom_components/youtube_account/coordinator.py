@@ -42,6 +42,7 @@ from .const import (
     TV_PLATFORM,
     WATCH_LATER_SETTLE,
 )
+from .follow import WatchLaterFollow
 from .youtube import FeedItem, WatchLaterItem
 
 if TYPE_CHECKING:
@@ -102,6 +103,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         self._watched: set[str] = set()
         # When a TV last left a video whose place in the lists is older than that.
         self._played: dict[str, datetime] = {}
+        self.follow = WatchLaterFollow(hass, self)
         self._cache = cache_store(hass, entry.entry_id)
         self.async_add_listener(self._save_cache)
 
@@ -163,6 +165,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
     async def async_shutdown(self) -> None:
         """Write the last read now, so a reload (an options change) starts from it."""
         await super().async_shutdown()
+        await self.follow.async_save()
         if (data := self._cache_data()) is not None:
             await self._cache.async_save(data)
 
@@ -528,6 +531,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             ) from err
         self._set_signed_in(True)
         self._store_cookies(refreshed)
+        self.follow.async_forget(removed)
         if self.data is not None and self.data.watch_later is not None:
             gone = set(removed)
             self.async_set_updated_data(

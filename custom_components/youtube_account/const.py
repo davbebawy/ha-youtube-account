@@ -29,6 +29,12 @@ FEED_MAX: Final = 300
 # Videos taken from a Mix (endless) or a playlist when it's played.
 MIX_LIMIT: Final = 25
 PLAYLIST_LIMIT: Final = 50
+# Watched this far, a Watch Later video is not queued (the card's clean_percent).
+WATCHED_PERCENT: Final = 90
+# More new Watch Later videos than this in one read are an earlier short read.
+FOLLOW_BURST: Final = 10
+# Seconds without a video on the TV until its queue stops following Watch Later.
+FOLLOW_IDLE: Final = 120
 # Seconds after a Watch Later video stops on a TV before Watch Later is read
 # again: YouTube takes a moment to store the new watched bar.
 WATCH_LATER_SETTLE: Final = 20

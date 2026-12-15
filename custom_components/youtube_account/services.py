@@ -39,7 +39,9 @@ SERVICE_MARK_WATCHED = "mark_watched"
 SERVICE_REMOVE_FROM_WATCH_LATER = "remove_from_watch_later"
 SERVICE_ADD_TO_WATCH_LATER = "add_to_watch_later"
 SERVICE_MOVE_IN_WATCH_LATER = "move_in_watch_later"
+SERVICE_FOLLOW_WATCH_LATER = "follow_watch_later"
 ATTR_AFTER = "after"
+ATTR_FOLLOW = "follow"
 ATTR_MEDIA = "media"
 ATTR_VIDEO = "video"
 ATTR_MAX_AGE = "max_age"
@@ -56,6 +58,12 @@ PLAY_SCHEMA = vol.Schema(
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_MEDIA): cv.string,
         vol.Optional(ATTR_MEDIA_ENQUEUE): vol.Coerce(MediaPlayerEnqueue),
+    }
+)
+FOLLOW_SCHEMA = vol.Schema(
+    {
+        vol.Required(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Optional(ATTR_FOLLOW, default=True): cv.boolean,
     }
 )
 REFRESH_SCHEMA = vol.Schema({vol.Optional(ATTR_MAX_AGE): cv.positive_int})
@@ -93,6 +101,15 @@ def async_setup_services(hass: HomeAssistant) -> None:
             blocking=True,
             context=call.context,
         )
+
+    async def follow_watch_later(call: ServiceCall) -> None:
+        entity_id = call.data[ATTR_ENTITY_ID]
+        _check_tv(hass, entity_id)
+        follow = _account(hass).follow
+        if call.data[ATTR_FOLLOW]:
+            follow.async_follow(entity_id)
+        elif follow.tv == entity_id:
+            follow.async_unfollow()
 
     async def refresh_feed(call: ServiceCall) -> None:
         account = _account(hass)
@@ -132,6 +149,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, SERVICE_PLAY, play, PLAY_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_REFRESH_FEED, refresh_feed, REFRESH_SCHEMA
+    )
+    hass.services.async_register(
+        DOMAIN, SERVICE_FOLLOW_WATCH_LATER, follow_watch_later, FOLLOW_SCHEMA
     )
     hass.services.async_register(DOMAIN, SERVICE_LOAD_MORE, load_more)
     hass.services.async_register(

@@ -70,10 +70,23 @@ assert.equal(r.querySelectorAll('[data-act="later-next"]').length, 1);
 assert.equal(r.querySelector('.live-np [data-act="later-next"]').textContent, "Watch Later next (1)");
 click(r.querySelector('.live-np [data-act="later-next"]'));
 await settle();
-assert.deepEqual(calls.at(-1), ["youtube_account", "play", { entity_id: P, media: "b", enqueue: "next" }]);
+assert.deepEqual(calls.slice(-2), [
+  ["youtube_account", "follow_watch_later", { entity_id: P, follow: true }],
+  ["youtube_account", "play", { entity_id: P, media: "b", enqueue: "next" }],
+]);
 // Already playing, or waiting in the queue: not sent again. Played before: sent.
 assert.deepEqual(card._unfinished("b"), []);
-assert.equal(card._laterButton("b"), "", "button with nothing to send");
+assert.match(card._laterButton("b"), />Watch Later next</, "no switch with nothing to queue yet");
+assert.equal(card._unfinished(null).length, 1);
+// On: it reads so, and a tap stops it.
+const h0 = card._hass;
+const wl = base["sensor.youtube_account_watch_later"];
+card.hass = { ...h0, states: { ...h0.states, "sensor.youtube_account_watch_later": st(wl.state, { ...wl.attributes, following: P }, "on") } };
+assert.equal(r.querySelector('.live-np [data-act="later-next"]').textContent, "Watch Later: on");
+click(r.querySelector('.live-np [data-act="later-next"]'));
+await settle();
+assert.deepEqual(calls.at(-1), ["youtube_account", "follow_watch_later", { entity_id: P, follow: false }]);
+card.hass = h0;
 const q0 = card._queue;
 card._queue = { id: "q", items: [{ uid: "b", status: "needs_action" }] };
 assert.deepEqual(card._unfinished("v1"), []);
@@ -292,6 +305,15 @@ assert.deepEqual(oc, [
   ["youtube_account", "play", { entity_id: P, media: "RDx", enqueue: "play" }],
 ], "the newest pick alone was not sent");
 assert.equal(c3._busy.size, 0, "player never freed");
+// Play Watch Later picks its videos once YouTube is open: one saved meanwhile is in.
+oc.length = 0;
+c3._laterNext();
+await settle();
+const h3 = c3._hass;
+c3.hass = { ...h3, states: { ...h3.states, "sensor.youtube_account_watch_later": st("4", { items: [...base["sensor.youtube_account_watch_later"].attributes.items, { id: "d", title: "D", percent: 0, duration: 60, url: "u" }] }, "d") } };
+await new Promise((res) => setTimeout(res, 2500));
+assert.deepEqual(oc.at(-1), ["youtube_account", "play", { entity_id: P, media: "b,d", enqueue: "play" }]);
+c3.hass = h3;
 // The same for a Watch Later list.
 oc.length = 0;
 c3._playLater("b");

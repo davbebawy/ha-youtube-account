@@ -17,6 +17,7 @@ from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN
 from .coordinator import YouTubeAccountCoordinator, cache_store
+from .follow import follow_store
 from .services import async_setup_services
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -70,12 +71,14 @@ async def async_setup_entry(
         await account.async_config_entry_first_refresh()
     entry.runtime_data = account
     entry.async_on_unload(account.async_follow_tvs())
+    entry.async_on_unload(await account.follow.async_start())
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 
 
 async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Delete the feed cache with the account."""
+    """Delete what the account kept on disk."""
+    await follow_store(hass, entry.entry_id).async_remove()
     await cache_store(hass, entry.entry_id).async_remove()
 
 

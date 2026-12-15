@@ -26,6 +26,9 @@
     "play": {
       "service": "mdi:play-circle"
     },
+    "follow_watch_later": {
+      "service": "mdi:playlist-play"
+    },
     "refresh_feed": {
       "service": "mdi:refresh"
     },

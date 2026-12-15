@@ -127,6 +127,20 @@
         }
       }
     },
+    "follow_watch_later": {
+      "name": "Follow Watch Later",
+      "description": "While on, a video newly saved to Watch Later joins the end of the TV's queue. Stops by itself 2 minutes after the TV has no video open.",
+      "fields": {
+        "entity_id": {
+          "name": "TV",
+          "description": "The YouTube on TV media player."
+        },
+        "follow": {
+          "name": "Follow",
+          "description": "Off stops following; the queue stays as it is."
+        }
+      }
+    },
     "refresh_feed": {
       "name": "Refresh home feed",
       "description": "Reads the YouTube home feed and Watch Later again.",
