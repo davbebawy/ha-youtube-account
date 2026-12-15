@@ -250,8 +250,52 @@ c3._pick("v1");
 click(c3.shadowRoot.querySelector('[data-act="play"]'));
 await settle();
 assert.deepEqual(oc[0], ["script", "apple_tv_launch_app", { source: "YouTube" }], "idle player not opened first");
+// A change of mind while YouTube opens: Play stays usable, the newest pick
+// is the only one sent, and YouTube is opened once.
+c3._pick("v1");
+const s3 = c3.shadowRoot;
+assert.equal(s3.querySelector('[data-act="play"]').disabled, false, "Play greyed out while YouTube opens");
+assert.equal(s3.querySelector('[data-act="add"]').disabled, true, "Queue usable while YouTube opens");
+assert.equal(s3.querySelector('[data-act="save"]').disabled, false, "Save greyed out while YouTube opens");
+c3._pick("RDx");
+click(s3.querySelector('[data-act="play"]'));
 await new Promise((res) => setTimeout(res, 2500));
-assert.deepEqual(oc.at(-1), ["youtube_account", "play", { entity_id: P, media: "v1", enqueue: "play" }]);
+assert.deepEqual(oc, [
+  ["script", "apple_tv_launch_app", { source: "YouTube" }],
+  ["youtube_account", "play", { entity_id: P, media: "RDx", enqueue: "play" }],
+], "the newest pick alone was not sent");
+assert.equal(c3._busy.size, 0, "player never freed");
+// The same for a Watch Later list.
+oc.length = 0;
+c3._playLater("b");
+await settle();
+assert.equal(c3._busy.has("player"), true, "list play not held while YouTube opens");
+await new Promise((res) => setTimeout(res, 2500));
+assert.equal(oc.at(-1)[1], "play_media");
+assert.equal(c3._busy.size, 0, "list play never freed");
+// A card edit during a play keeps its hold, so the end of the play frees it.
+const cfg3 = c3._config;
+oc.length = 0;
+c3._playMedia("v1", "play", "Playing");
+await settle();
+c3.setConfig(cfg3);
+assert.equal(c3._busy.get("player"), 1, "hold lost by a card edit");
+await new Promise((res) => setTimeout(res, 2500));
+assert.equal(c3._busy.size, 0, "hold count wrong after a card edit");
+// Two TVs: going back to the first while both open does not open it again.
+const opened = [];
+const realOpen = c3._openAndWait;
+let letGo;
+const gate = new Promise((res) => { letGo = res; });
+c3._openAndWait = async (t) => { opened.push(t.entity); await gate; return false; };
+const waits = ["a", "b", "a"].map((entity) => c3._send({ entity }, true, () => assert.fail("sent after a failed open")));
+await settle();
+assert.deepEqual(opened, ["a", "b"]);
+letGo();
+await Promise.all(waits);
+assert.equal(c3._opening.size, 0, "open never cleared");
+assert.equal(c3._busy.size, 0, "failed open not freed");
+c3._openAndWait = realOpen;
 c3.remove();
 
 // Busy scopes: a slow TV call (the wake) greys out only the player buttons;
@@ -267,22 +311,56 @@ const r4 = c4.shadowRoot;
 const dis = (act) => r4.querySelector(`[data-act="${act}"]`).disabled;
 c4._pick("v1");
 c4._call("script", "apple_tv_launch_app", { source: "YouTube" });
-assert.equal(dis("play"), true, "Play usable while the TV wakes");
+assert.equal(dis("add"), true, "Queue usable while the TV wakes");
 assert.equal(dis("save"), false, "Save to Watch Later greyed out by a TV call");
 assert.equal(dis("watched"), false, "Mark watched greyed out by a TV call");
 c4._render();
 c4._pick("v1");
 assert.equal(dis("save"), false, "Save greyed out after a redraw");
-assert.equal(dis("play"), true, "Play usable after a redraw");
+assert.equal(dis("add"), true, "Queue usable after a redraw");
 c4._call("youtube_account", "mark_watched", { video: "v1" });
 assert.equal(dis("watched"), true, "Mark watched usable during its own call");
 hold.script();
 await settle();
-assert.equal(dis("play"), false, "Play still greyed out after the TV call ended");
+assert.equal(dis("add"), false, "Queue still greyed out after the TV call ended");
 assert.equal(dis("watched"), true, "account call cleared by the TV call");
 hold.youtube_account();
 await settle();
 assert.equal(dis("watched"), false);
+// youtube_account.play is a TV call too: it waits up to 45 s for YouTube.
+click(r4.querySelector('[data-act="play"]'));
+await settle();
+c4._pick("v1");
+assert.equal(dis("add"), true, "Queue usable while a play runs");
+assert.equal(dis("save"), false, "Save to Watch Later greyed out by a play");
+// Watch Later drag goes to the account: a play must not block it; a queue drag waits.
+const dragged = (kind) => {
+  const list = document.createElement("div");
+  list.dataset.dragList = kind;
+  list.innerHTML = '<div data-drag-id="a"><i data-drag></i></div>';
+  let began = false;
+  c4._dragStart({ target: list.querySelector("[data-drag]"), preventDefault: () => { began = true; } });
+  window.dispatchEvent(new w.Event("pointerup"));
+  return began;
+};
+assert.equal(dragged("later"), true, "Watch Later drag blocked by a play");
+assert.equal(dragged("queue"), false, "queue drag usable while a play runs");
+const P2 = "media_player.youtube_on_macbook";
+c4.hass = { ...bhass, entities: { ...bhass.entities, [P2]: { platform: "youtube_on_tv" } }, states: { ...bhass.states,
+  [P2]: st("idle", { friendly_name: "YouTube on MacBook" }, "9"),
+  "sensor.youtube_account_last_watched": st("Vid", { video_id: "v1", playing: false, position: 5, duration: 10 }, "9") } };
+c4._render();
+c4._pick("v1");
+assert.equal(dis("move"), true, "Move usable while a play runs");
+assert.equal(dis("resume"), true, "Resume usable while a play runs");
+assert.match(c4._offHint({ entity: P, open: {} }), /data-act="open"[^>]*data-busy="player" disabled/, "Open usable while a play runs");
+// Two holds: the first to end does not free the buttons.
+const other = c4._hold("player", async () => {});
+await other;
+assert.equal(dis("add"), true, "a call that ended freed another call's hold");
+hold.youtube_account();
+await settle();
+assert.equal(dis("add"), false, "Queue still greyed out after the play ended");
 c4.remove();
 console.log("card smoke: ok");
 process.exit(0);

@@ -112,7 +112,9 @@ class YouTubeFeedCard extends HTMLElement {
     this._config = { layout: "auto", max_age: 900, clean_percent: 90, ...config };
     this._filter = "all";
     this._picked = null;
-    this._busy = new Set(); // scopes with a call running: "player" (the TV) or "account"
+    this._busy = this._busy || new Map(); // scope ("player", the TV, or "account") to its number of running holds
+    this._playPick = this._playPick || 0; // counts plays asked for; only the newest is sent
+    this._opening = this._opening || new Map(); // player entity to its open of YouTube under way
     this._toast = null;
     this._confirm = false;
     this._settings = null; // the open settings panel: { value, saving, error }
@@ -337,18 +339,32 @@ class YouTubeFeedCard extends HTMLElement {
   // A call greys out only the buttons of its own scope: a slow TV wake does
   // not hold Save to Watch Later or Mark watched, which need only the account.
   async _call(domain, service, data, done, scope = domain === "youtube_account" ? "account" : "player") {
-    this._busy.add(scope);
-    this._applyBusy();
-    try {
-      await this._hass.callService(domain, service, data);
-      if (done) this._showToast(done);
-      return true;
-    } catch (err) {
-      this._showToast(err.message || String(err));
-      return false;
-    } finally {
-      this._busy.delete(scope);
+    return this._hold(scope, async () => {
+      try {
+        await this._hass.callService(domain, service, data);
+        if (done) this._showToast(done);
+        return true;
+      } catch (err) {
+        this._showToast(err.message || String(err));
+        return false;
+      }
+    });
+  }
+
+  // Holds a scope's buttons while run() works. Holds are counted, so one that
+  // ends does not free buttons another still holds.
+  async _hold(scope, run) {
+    const count = (by) => {
+      const n = (this._busy.get(scope) || 0) + by;
+      if (n) this._busy.set(scope, n);
+      else this._busy.delete(scope);
       this._applyBusy();
+    };
+    count(1);
+    try {
+      return await run();
+    } finally {
+      count(-1);
     }
   }
 
@@ -401,16 +417,27 @@ class YouTubeFeedCard extends HTMLElement {
     const target = this._targetPlayer();
     if (!target) return this._showToast("No YouTube on TV player found");
     this._picked = null;
-    const call = async () =>
-      (await this._ready(target)) &&
+    const call = () => this._send(target, enqueue === "play", () =>
       this._call(
         "youtube_account",
         "play",
         { entity_id: target.entity, media: mediaId, enqueue },
         `${label} on ${this._playerName(target)}`,
-      );
+        "player", // waits for the TV, so it must not block Save to Watch Later
+      ));
     if (leaves) this._leaveHome(leaves, call);
     else call();
+  }
+
+  // Opens YouTube when needed, then sends. The player buttons are held from the
+  // click, but Play stays usable: a new pick while YouTube opens replaces the
+  // one still waiting.
+  _send(target, play, send) {
+    const pick = play ? ++this._playPick : null;
+    return this._hold("player", async () => {
+      if (!(await this._ready(target))) return false;
+      return (pick === null || pick === this._playPick) && send();
+    });
   }
 
   // A Watch Later video plays with the videos below it queued, in list order.
@@ -423,13 +450,12 @@ class YouTubeFeedCard extends HTMLElement {
     const target = this._targetPlayer();
     if (!target) return this._showToast("No YouTube on TV player found");
     this._picked = null;
-    if (!(await this._ready(target))) return;
-    this._call(
+    await this._send(target, true, () => this._call(
       "media_player",
       "play_media",
       { entity_id: target.entity, media_content_type: "playlist", media_content_id: ids.join(","), enqueue: "play" },
       `Playing, ${ids.length - 1} more from Watch Later queued on ${this._playerName(target)}`,
-    );
+    ));
   }
 
   // Take an item off home now; put it back when the call fails.
@@ -458,7 +484,17 @@ class YouTubeFeedCard extends HTMLElement {
   // the player still reads idle, and a play then lands in the quarter view
   // too. So only a playing or paused player skips the open; opening YouTube
   // when it is already in front just brings it forward.
-  async _ready(target) {
+  // A pick during an open waits for that open instead of starting another.
+  _ready(target) {
+    let opening = this._opening.get(target.entity);
+    if (!opening) {
+      opening = this._openAndWait(target).finally(() => this._opening.delete(target.entity));
+      this._opening.set(target.entity, opening);
+    }
+    return opening;
+  }
+
+  async _openAndWait(target) {
     const closed = () => ["off", "unavailable"].includes(this._state(target.entity)?.state);
     const live = ["playing", "paused"].includes(this._state(target.entity)?.state);
     if (!target.open || live) return true;
@@ -480,7 +516,8 @@ class YouTubeFeedCard extends HTMLElement {
     const handle = ev.target.closest?.("[data-drag]");
     const row = handle?.closest("[data-drag-id]");
     const list = row?.parentElement;
-    if (!row || !list?.dataset.dragList || this._busy.size) return;
+    const scope = list?.dataset.dragList === "queue" ? "player" : "account";
+    if (!row || !list?.dataset.dragList || this._busy.has(scope)) return;
     ev.preventDefault();
     const drag = { target: null, before: false };
     row.classList.add("dragging");
@@ -699,7 +736,7 @@ class YouTubeFeedCard extends HTMLElement {
         );
         break;
       case "open":
-        this._open(player);
+        this._hold("player", () => this._ready(player));
         break;
       default:
     }
@@ -889,7 +926,7 @@ class YouTubeFeedCard extends HTMLElement {
   _offHint(player) {
     const name = esc(this._playerName(player));
     if (player.open) {
-      return `<div class="hint">YouTube is closed on ${name}. <button class="link" data-act="open" data-player="${esc(player.entity)}">Open YouTube</button> first, then pick a video.</div>`;
+      return `<div class="hint">YouTube is closed on ${name}. <button class="link" data-act="open" data-player="${esc(player.entity)}" ${this._busyAttr("player")}>Open YouTube</button> first, then pick a video.</div>`;
     }
     return `<div class="hint">YouTube is closed on ${name}. Open it on the TV first.</div>`;
   }
@@ -962,7 +999,7 @@ class YouTubeFeedCard extends HTMLElement {
   // whole row on a phone). Each icon's label says what it does.
   _overlay(i) {
     const btn = (act, icon, label, primary = false, id = i.id) =>
-      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${this._busyAttr(ACCOUNT_ACTS.has(act) ? "account" : "player")}>${icon}</button>`;
+      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${act === "play" ? "" : this._busyAttr(ACCOUNT_ACTS.has(act) ? "account" : "player")}>${icon}</button>`;
     const here = `<a class="ov-btn" href="${esc(this._hereUrl(i.url))}" target="_blank" rel="noopener" aria-label="Play on this device" data-tip="Play on this device">${ICON.here}</a>`;
     let buttons;
     if (i.kind === "video") {
@@ -997,7 +1034,7 @@ class YouTubeFeedCard extends HTMLElement {
     const pct = a.duration ? Math.min(100, (a.position / a.duration) * 100) : 0;
     const left = a.queue_left ? ` ${a.queue_left} more in its queue.` : "";
     const target = this._targetPlayer();
-    const buttons = target ? `<button class="act primary" data-act="resume" data-player="${esc(target.entity)}">Resume on ${esc(this._playerName(target))}</button>` : "";
+    const buttons = target ? `<button class="act primary" data-act="resume" data-player="${esc(target.entity)}" ${this._busyAttr("player")}>Resume on ${esc(this._playerName(target))}</button>` : "";
     return `<div class="panel">
       <div class="cap">Continue watching</div>
       <div class="name">${esc(s.state)}</div>
@@ -1056,7 +1093,7 @@ class YouTubeFeedCard extends HTMLElement {
         <div class="name">${esc(a.media_title || a.media_content_id)}</div>
         <div class="bar"><span class="np-fill"></span><span></span></div>
         <div class="muted mono np-time"></div>
-        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}">Move to ${esc(this._playerName(o))}</button>`).join("")}
+        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}
           <a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>
       </div>`;
     }
