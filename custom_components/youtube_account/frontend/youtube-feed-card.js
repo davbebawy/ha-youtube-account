@@ -27,8 +27,8 @@
  *       open:                    # optional: how to open YouTube when it's off
  *         action: script.apple_tv_launch_app
  *         data: { source: YouTube }
- *   player_options:              # with no players list: name/open per found player
- *     media_player.youtube_on_tv: { name: Apple TV, open: { ... } }
+ *   player_options:              # with no players list: name/open/app per found player
+ *     media_player.youtube_on_tv: { name: Apple TV, open: { ... }, app: media_player.mutube }
  *   exclude: [media_player.x]    # with no players list: players to leave out
  *   layout: auto                 # auto | list | grid (auto: grid from 520 px)
  *   ios_browser: brave           # optional: "Here" links open in Brave on iPhone/iPad
@@ -48,6 +48,10 @@ const LIST_LIMIT = 50;
 // how long after that before a play (the app answers before it is ready).
 const OPEN_WAIT_MS = 30000;
 const OPEN_SETTLE_MS = 2000;
+// How long after its last change an app that reports itself in front counts as
+// in front: the Apple TV screensaver leaves MuTube's app_state at foreground.
+// Keep it below the Apple TV's screensaver delay (Settings > General > Screen Saver).
+const APP_FRONT_MS = 3 * 60 * 1000;
 // Overlay actions that go to the YouTube account, not the TV (their own busy scope).
 const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
 // Card widths: the feed turns into a grid, then gains a side column.
@@ -487,8 +491,9 @@ class YouTubeFeedCard extends HTMLElement {
   //
   // Idle is not enough: behind the Apple TV screensaver or in the background
   // the player still reads idle, and a play then lands in the quarter view
-  // too. So only a playing or paused player skips the open; opening YouTube
-  // when it is already in front just brings it forward.
+  // too. So a playing or paused player skips the open, and so does one whose
+  // app reports itself in front and was used in the last minutes (_appInFront);
+  // opening YouTube when it is already in front just brings it forward.
   // A pick during an open waits for that open instead of starting another.
   _ready(target) {
     let opening = this._opening.get(target.entity);
@@ -499,10 +504,21 @@ class YouTubeFeedCard extends HTMLElement {
     return opening;
   }
 
+  // The player's app (player option app: its own media player with app_state,
+  // as MuTube) is in front and was used in the last minutes: a play goes straight
+  // in, with no open and no settle wait. Older than that it may sit behind the
+  // screensaver, where a play lands in the quarter view, so the open stays.
+  _appInFront(target) {
+    const s = target.app && this._state(target.app);
+    if (!s || ["off", "unavailable", "unknown"].includes(s.state)) return false;
+    if (s.attributes?.app_state !== "foreground") return false;
+    return Date.now() - new Date(s.last_changed).getTime() < APP_FRONT_MS;
+  }
+
   async _openAndWait(target) {
     const closed = () => ["off", "unavailable"].includes(this._state(target.entity)?.state);
     const live = ["playing", "paused"].includes(this._state(target.entity)?.state);
-    if (!target.open || live) return true;
+    if (!target.open || live || this._appInFront(target)) return true;
     if (!(await this._open(target))) return false;
     const until = Date.now() + OPEN_WAIT_MS;
     while (closed() && Date.now() < until) await new Promise((res) => setTimeout(res, 500));
