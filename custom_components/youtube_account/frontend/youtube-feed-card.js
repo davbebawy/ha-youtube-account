@@ -125,6 +125,9 @@ class YouTubeFeedCard extends HTMLElement {
     this._np = {}; // Now playing clock per player: see _anchor
     this._queue = null; // { id, items } of the target player's queue list
     this._gone = new Set(); // queued or saved on this visit: off home at once
+    for (const el of this._npCards || []) el.remove();
+    this._npCards = null; // cards from now_playing_cards, built once: see _mountNpCards
+    this._npGen = (this._npGen || 0) + 1; // a build started for an older config is dropped
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
   }
 
@@ -145,6 +148,7 @@ class YouTubeFeedCard extends HTMLElement {
     }
     if (first) this._maybeRefresh();
     this._syncQueue();
+    for (const el of this._npCards || []) el.hass = hass;
   }
 
   connectedCallback() {
@@ -865,11 +869,11 @@ class YouTubeFeedCard extends HTMLElement {
         <div class="main">
           ${this._header(feed)}
           <div class="settings-slot">${this._settingsPanel()}</div>
-          ${this._side ? "" : `<div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="live-queue">${this._queuePanel()}</div>`}
+          ${this._side ? "" : `<div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="np-cards"></div><div class="live-queue">${this._queuePanel()}</div>`}
           ${this._filters(feed)}
           <div class="feed ${this._grid ? "grid" : "list"}" ${this._filter === "later" ? 'data-drag-list="later"' : ""}>${this._feedItems()}</div>
         </div>
-        ${this._side ? `<aside class="side"><div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="live-queue">${this._queuePanel()}</div></aside>` : ""}
+        ${this._side ? `<aside class="side"><div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="np-cards"></div><div class="live-queue">${this._queuePanel()}</div></aside>` : ""}
       </div>
       <div class="toast-slot">${this._toast ? `<div class="toast" role="status">${esc(this._toast)}</div>` : ""}</div>
     </ha-card>`;
@@ -902,6 +906,45 @@ class YouTubeFeedCard extends HTMLElement {
     });
     if (scroll) root.querySelector(".feed").scrollTop = scroll;
     this._tickNp();
+    this._mountNpCards();
+  }
+
+  // Cards under Now playing (config now_playing_cards: a list of card configs, such
+  // as the dashboard's own player controls), made once with Home Assistant's card
+  // helpers and moved into each new layout, so a full redraw keeps them and their state.
+  async _mountNpCards() {
+    const list = this._config.now_playing_cards;
+    if (!Array.isArray(list) || !list.length) return;
+    if (!this._npCards) {
+      if (this._npBuilding === this._npGen) return;
+      const gen = (this._npBuilding = this._npGen);
+      const helpers = await window.loadCardHelpers?.();
+      if (gen !== this._npGen) return; // setConfig ran meanwhile; the next render builds the new list
+      this._npBuilding = null;
+      if (!helpers) return;
+      this._npCards = list.map((c, i) => this._npCard(helpers, c, i));
+    }
+    const slot = this.shadowRoot?.querySelector(".np-cards");
+    if (!slot) return;
+    for (const el of this._npCards) {
+      el.hass = this._hass;
+      if (el.parentNode !== slot) slot.appendChild(el);
+    }
+  }
+
+  // One card under Now playing. A custom card whose code loads after the card was
+  // made asks for a rebuild (ll-rebuild), as stack cards handle it: make it again.
+  _npCard(helpers, cfg, i) {
+    const el = helpers.createCardElement(cfg);
+    el.addEventListener("ll-rebuild", (ev) => {
+      ev.stopPropagation();
+      if (!this._npCards || this._npCards[i] !== el) return;
+      const next = this._npCard(helpers, cfg, i);
+      next.hass = this._hass;
+      this._npCards[i] = next;
+      if (el.parentNode) el.replaceWith(next);
+    }, { once: true });
+    return el;
   }
 
   _hover() {
@@ -1212,6 +1255,8 @@ class YouTubeFeedCard extends HTMLElement {
   _style() {
     return `<style>
       :host { display: block; --yt-accent: var(--primary-color, #2563eb); --yt-surface: var(--secondary-background-color, #141414); --yt-muted: var(--secondary-text-color, #a8a8a8); }
+      .np-cards { display: grid; gap: 8px; }
+      .np-cards:not(:empty) { margin: 8px 0 12px; }
       ha-card { position: relative; padding: 16px; overflow: hidden; }
       button, a.act { font: inherit; }
       .layout { display: flex; gap: 20px; }
