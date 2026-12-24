@@ -64,6 +64,19 @@ assert.match(r.querySelector(".clean").textContent, /Remove 2 videos watched 90%
 click(r.querySelector('[data-act="clean-yes"]'));
 await settle();
 assert.deepEqual(calls.at(-1), ["youtube_account", "remove_from_watch_later", { videos: ["a", "c"] }]);
+// Off the list at once, before Watch Later itself changes; still off once answered.
+assert.deepEqual([...r.querySelectorAll(".item .thumb")].map((e) => e.dataset.id), ["b"], "removed videos still listed");
+assert.equal(r.querySelector(".chip[data-filter=later]").textContent, "Watch Later 1");
+{
+  // Once the list leaves them out they are forgotten: saved again, they show again.
+  const h = card._hass;
+  const list = base["sensor.youtube_account_watch_later"].attributes.items;
+  const key = "sensor.youtube_account_watch_later";
+  card.hass = { ...h, states: { ...h.states, [key]: st("1", { items: list.filter((i) => i.id === "b") }, "gone") } };
+  assert.equal(card._removed.size, 0, "removed videos never forgotten");
+  card.hass = h;
+  assert.equal(r.querySelectorAll(".item").length, 3, "a video saved again stays hidden");
+}
 // Watch Later next, in Now playing: only b is under 90%; after the playing video.
 card._render();
 assert.equal(r.querySelectorAll('[data-act="later-next"]').length, 1);
@@ -367,15 +380,16 @@ c4._render();
 c4._pick("v1");
 assert.equal(dis("save"), false, "Save greyed out after a redraw");
 assert.equal(dis("add"), true, "Queue usable after a redraw");
-c4._call("youtube_account", "mark_watched", { video: "v1" });
-assert.equal(dis("watched"), true, "Mark watched usable during its own call");
+c4._call("youtube_account", "refresh_feed", {});
+assert.equal(dis("refresh"), true, "Refresh usable during its own call");
+assert.equal(dis("save"), false, "Save greyed out by an account call");
 hold.script();
 await settle();
 assert.equal(dis("add"), false, "Queue still greyed out after the TV call ended");
-assert.equal(dis("watched"), true, "account call cleared by the TV call");
+assert.equal(dis("refresh"), true, "account call cleared by the TV call");
 hold.youtube_account();
 await settle();
-assert.equal(dis("watched"), false);
+assert.equal(dis("refresh"), false);
 // youtube_account.play is a TV call too: it waits up to 45 s for YouTube.
 click(r4.querySelector('[data-act="play"]'));
 await settle();
@@ -402,7 +416,7 @@ c4._render();
 c4._pick("v1");
 assert.equal(dis("move"), true, "Move usable while a play runs");
 assert.equal(dis("resume"), true, "Resume usable while a play runs");
-assert.match(c4._offHint({ entity: P, open: {} }), /data-act="open"[^>]*data-busy="player" disabled/, "Open usable while a play runs");
+assert.match(c4._offHint({ entity: P, open: {} }), /data-act="open"[^>]*data-busy="player"/, "Open is not marked to wait for a play");
 // Two holds: the first to end does not free the buttons.
 const other = c4._hold("player", async () => {});
 await other;
@@ -411,5 +425,81 @@ hold.youtube_account();
 await settle();
 assert.equal(dis("add"), false, "Queue still greyed out after the play ended");
 c4.remove();
+
+// Save and Watched change only their own tile: the others keep their elements
+// (no flash), and a second one goes out while the first still runs.
+const sent = [];
+const vids = (ids) => st(String(ids.length), { updated_at: "2026-10-02T12:00:00Z", items: ids.map((id) => (
+  { kind: "video", id, title: id, percent: 0, duration: 60, thumbnail: `t-${id}`, url: "u" })) }, ids.join());
+const fhass = (ids, later) => ({ ...hass(10, "f"),
+  callService: (d, s, data) => new Promise((res, rej) => { sent.push({ s, data, res, rej }); }),
+  states: { ...hass(10, "f").states, "sensor.youtube_account_home_feed": vids(ids),
+    "sensor.youtube_account_watch_later": st(String(later.length), { items: later.map((id) => ({ id, title: id, percent: 0, duration: 60, url: "u" })) }, `l${later}`) } });
+const c5 = document.createElement("youtube-feed-card");
+Object.defineProperty(c5, "clientWidth", { get: () => 900 });
+c5.setConfig({ max_age: 900 });
+document.body.appendChild(c5);
+c5.hass = fhass(["p", "q", "s", "t"], []);
+const r5 = c5.shadowRoot;
+const tiles = () => new Map([...r5.querySelectorAll(".feed > .item")].map((e) => [e.querySelector(".thumb").dataset.id, e]));
+const kept = tiles();
+const frame5 = r5.querySelector("ha-card");
+const same5 = (why) => {
+  assert.equal(r5.querySelector("ha-card"), frame5, `${why}: the card was rebuilt`);
+  for (const [id, el] of tiles()) assert.equal(el, kept.get(id), `${why}: tile ${id} was rebuilt`);
+};
+sent.length = 0;
+c5._pick("p");
+click(r5.querySelector('[data-act="watched"]'));
+assert.deepEqual([...tiles().keys()], ["q", "s", "t"], "watched video still on home");
+c5._pick("s");
+assert.equal(r5.querySelector('[data-act="save"]').disabled, false, "Save locked while Watched runs");
+click(r5.querySelector('[data-act="save"]'));
+assert.deepEqual([...tiles().keys()], ["q", "t"]);
+assert.deepEqual(sent.map((c) => c.s), ["mark_watched", "add_to_watch_later"], "the second action waited");
+same5("click");
+c5._pick("t");
+sent[0].res();
+await settle();
+c5.hass = fhass(["q", "s", "t"], []);
+c5.hass = fhass(["q", "s", "t"], ["s"]);
+sent[1].res();
+await settle();
+assert.deepEqual([...tiles().keys()], ["q", "t"]);
+same5("answer");
+assert.ok(tiles().get("t").querySelector(".ov"), "open actions closed by an answer");
+// A failed Watched puts its tile back in its place.
+click(r5.querySelector('[data-act="watched"]'));
+sent.at(-1).rej(new Error("no"));
+await settle();
+assert.deepEqual([...tiles().keys()], ["q", "t"], "tile not back after a failed Watched");
+// A new order and a changed title: the tiles move, and the picture stays.
+const pic = tiles().get("t").querySelector("img");
+const moved = fhass(["t", "q", "z"], ["s"]);
+moved.states["sensor.youtube_account_home_feed"].attributes.items[0].title = "T2";
+c5.hass = moved;
+assert.deepEqual([...tiles().keys()], ["t", "q", "z"]);
+assert.equal(tiles().get("q"), kept.get("q"));
+assert.equal(tiles().get("t").querySelector("img"), pic, "picture reloaded by a new title");
+assert.equal(tiles().get("t").querySelector(".name").textContent, "T2");
+// With a mouse: the tile that slides under a still pointer does not open, and the
+// second half of a double-click sends nothing.
+c5._hover = () => true;
+c5._pick("t");
+const at = (type, el, x, detail = 1) => el.dispatchEvent(new w.MouseEvent(type, { bubbles: true, clientX: x, clientY: 50, detail }));
+at("click", r5.querySelector('[data-act="watched"]'), 50);
+let n5 = sent.length;
+at("mouseover", tiles().get("q"), 51);
+assert.equal(c5._picked, null, "the next tile opened under a still pointer");
+at("mousemove", tiles().get("q"), 80);
+assert.equal(c5._picked, "q", "hover dead after a tile left");
+at("click", r5.querySelector('[data-act="watched"]'), 80, 2);
+assert.equal(sent.length, n5, "a double-click acted on the next video");
+// An error is not covered by the next call's answer.
+sent.at(-1).rej(new Error("no luck"));
+await settle();
+c5._showToast("Saved to Watch Later");
+assert.equal(r5.querySelector(".toast").textContent, "no luck");
+c5.remove();
 console.log("card smoke: ok");
 process.exit(0);

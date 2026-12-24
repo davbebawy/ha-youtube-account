@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import timedelta
 from pathlib import Path
+import threading
 from unittest.mock import MagicMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
@@ -385,6 +387,75 @@ async def test_mark_watched(
     await hass.async_block_till_done()
     assert mock_fetch.call_count == 2
     assert hass.states.get(FEED_ID).state == "1"
+
+
+async def test_refreshes_together_read_once(
+    hass: HomeAssistant,
+    init_account: MockConfigEntry,
+    mock_fetch: MagicMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """Cards that open at the same time on an old feed cause one read."""
+    freezer.tick(timedelta(hours=1))
+    before = mock_fetch.call_count
+
+    # The first read ends only after all three calls have begun.
+    begun = threading.Event()
+
+    def fetch(*args: object) -> object:
+        begun.wait(5)
+        return mock_fetch(*args)
+
+    async def refresh(last: bool) -> None:
+        if last:
+            hass.loop.call_soon(begun.set)
+        await hass.services.async_call(
+            DOMAIN, "refresh_feed", {"max_age": 900}, blocking=True
+        )
+
+    with patch.object(youtube, "fetch_feed_page", new=fetch):
+        await asyncio.gather(refresh(False), refresh(False), refresh(True))
+    assert mock_fetch.call_count == before + 1
+
+
+async def test_account_calls_take_turns(
+    hass: HomeAssistant, init_account: MockConfigEntry
+) -> None:
+    """A save during a mark waits for it, and starts from the cookies it left."""
+    started, release = threading.Event(), threading.Event()
+    seen: list[str] = []
+
+    def mark(cookies: str, video_id: str) -> str:
+        started.set()
+        release.wait(5)
+        seen.append("marked")
+        return REFRESHED + "#marked\n"
+
+    def add(cookies: str, video_id: str) -> tuple[list[youtube.WatchLaterItem], str]:
+        seen.append(cookies)
+        return list(WATCH_LATER), cookies
+
+    with (
+        # Plain functions: the test harness runs a Mock in the event loop.
+        patch.object(youtube, "mark_watched", new=mark),
+        patch.object(youtube, "add_to_watch_later", new=add),
+    ):
+        marking = hass.async_create_task(
+            hass.services.async_call(
+                DOMAIN, "mark_watched", {"video": "OmmaHKzxtVw"}, blocking=True
+            )
+        )
+        await hass.async_add_executor_job(started.wait, 5)
+        saving = hass.async_create_task(
+            hass.services.async_call(
+                DOMAIN, "add_to_watch_later", {"video": A}, blocking=True
+            )
+        )
+        await asyncio.sleep(0.05)
+        assert seen == []
+        release.set()
+        await asyncio.gather(marking, saving)
+    assert seen == ["marked", REFRESHED + "#marked\n"]
 
 
 async def test_mark_watched_errors(

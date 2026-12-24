@@ -20,6 +20,10 @@
  * for it. The queue and Watch Later reorder by dragging a row's grip:
  * todo/item/move and youtube_account.move_in_watch_later.
  *
+ * An update changes only the tiles and panels that differ (_render, _patchFeed),
+ * so the page does not flash or lose its place. Save, Watched and Remove show at
+ * once and hold no buttons; the integration sends them to YouTube in turn.
+ *
  *   type: custom:youtube-feed-card
  *   players:                     # optional fixed list; default: every YouTube on TV
  *     - entity: media_player.youtube_on_tv   # player, found again on each update
@@ -52,8 +56,10 @@ const OPEN_SETTLE_MS = 2000;
 // in front: the Apple TV screensaver leaves MuTube's app_state at foreground.
 // Keep it below the Apple TV's screensaver delay (Settings > General > Screen Saver).
 const APP_FRONT_MS = 3 * 60 * 1000;
-// Overlay actions that go to the YouTube account, not the TV (their own busy scope).
+// Overlay actions that go to the YouTube account, not the TV: they hold no buttons.
 const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
+// Actions that take their tile off the list, so another slides under the pointer.
+const LEAVE_ACTS = new Set([...ACCOUNT_ACTS, "next", "add"]);
 // Card widths: the feed turns into a grid, then gains a side column.
 // A landscape phone (about 750 px inside a pop-up) gets both.
 const GRID_MIN_WIDTH = 520;
@@ -128,18 +134,21 @@ class YouTubeFeedCard extends HTMLElement {
     this._choice = null; // the player picked in Now playing on this visit
     this._np = {}; // Now playing clock per player: see _anchor
     this._queue = null; // { id, items } of the target player's queue list
-    this._gone = new Set(); // queued or saved on this visit: off home at once
+    this._gone = new Set(); // queued, saved or marked watched on this visit: off home at once
+    this._removed = new Map(); // video id to whether its removal from Watch Later was answered
     for (const el of this._npCards || []) el.remove();
     this._npCards = null; // cards from now_playing_cards, built once: see _mountNpCards
     this._npGen = (this._npGen || 0) + 1; // a build started for an older config is dropped
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
+    this._shown = this._lastFeedKey = null; // drawn anew with the next state
   }
 
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
-    // The feed redraws whole; players and the session change every few
-    // seconds and redraw only their own parts, so thumbnails don't reload.
+    this._pruneRemoved();
+    // Players and the session change every few seconds and touch only their
+    // own parts; the feed is compared only when it changed.
     const feedKey = this._feedKey();
     const liveKey = this._liveKey();
     if (feedKey !== this._lastFeedKey) {
@@ -339,24 +348,25 @@ class YouTubeFeedCard extends HTMLElement {
     this._refreshed = true;
     this._hass
       .callService("youtube_account", "refresh_feed", { max_age: this._config.max_age })
-      .catch((err) => this._showToast(err.message || "Could not read the feed"));
+      .catch((err) => this._showToast(err.message || "Could not read the feed", true));
   }
 
   // Actions
 
   // A call greys out only the buttons of its own scope: a slow TV wake does
-  // not hold Save to Watch Later or Mark watched, which need only the account.
+  // not hold Refresh. Scope null holds none.
   async _call(domain, service, data, done, scope = domain === "youtube_account" ? "account" : "player") {
-    return this._hold(scope, async () => {
+    const run = async () => {
       try {
         await this._hass.callService(domain, service, data);
         if (done) this._showToast(done);
         return true;
       } catch (err) {
-        this._showToast(err.message || String(err));
+        this._showToast(err.message || String(err), true);
         return false;
       }
-    });
+    };
+    return scope ? this._hold(scope, run) : run();
   }
 
   // Holds a scope's buttons while run() works. Holds are counted, so one that
@@ -398,6 +408,7 @@ class YouTubeFeedCard extends HTMLElement {
       if (result.type !== "create_entry") throw new Error("The settings form did not accept the value");
       this._settings = null;
       this._savedMins = value;
+      this._renderSettings();
       this._render();
       this._showToast(value ? `Reads again at most every ${value} min` : "Reads every time the feed opens");
     } catch (err) {
@@ -415,15 +426,17 @@ class YouTubeFeedCard extends HTMLElement {
     });
   }
 
+  // Only marks the button: _applyBusy, after each redraw, sets disabled. Kept out
+  // of the HTML so a call starting or ending does not make a part look changed.
   _busyAttr(scope) {
-    return `data-busy="${scope}" ${this._busy.has(scope) ? "disabled" : ""}`;
+    return `data-busy="${scope}"`;
   }
 
   // Through the account, which turns a Mix or playlist into its videos.
   // Queued (add or next), the item leaves home at once: it is in the queue now.
   _playMedia(mediaId, enqueue, label, leaves) {
     const target = this._targetPlayer();
-    if (!target) return this._showToast("No YouTube on TV player found");
+    if (!target) return this._showToast("No YouTube on TV player found", true);
     this._picked = null;
     const call = () => this._send(target, enqueue === "play", () =>
       this._call(
@@ -451,12 +464,12 @@ class YouTubeFeedCard extends HTMLElement {
   // A Watch Later video plays with the videos below it queued, in list order.
   // The account sends them as one list, the first from where it was left.
   async _playLater(id) {
-    const later = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id);
+    const later = this._laterItems().map((i) => i.id);
     const from = later.indexOf(id);
     const ids = from < 0 ? [id] : later.slice(from, from + LIST_LIMIT);
     if (ids.length < 2) return this._playMedia(id, "play", "Playing");
     const target = this._targetPlayer();
-    if (!target) return this._showToast("No YouTube on TV player found");
+    if (!target) return this._showToast("No YouTube on TV player found", true);
     this._picked = null;
     await this._send(target, true, () => this._call(
       "youtube_account",
@@ -474,6 +487,29 @@ class YouTubeFeedCard extends HTMLElement {
     if (!(await call())) {
       this._gone.delete(id);
       this._render();
+    }
+  }
+
+  // Take videos off the Watch Later list now; put them back when the call fails.
+  async _leaveLater(ids, done) {
+    for (const id of ids) this._removed.set(id, false);
+    this._render();
+    const ok = await this._call("youtube_account", "remove_from_watch_later", { videos: ids }, done, null);
+    for (const id of ids) {
+      if (ok) this._removed.set(id, true);
+      else this._removed.delete(id);
+    }
+    this._pruneRemoved();
+    this._render();
+  }
+
+  // A removed video is hidden until the list itself leaves it out, so one saved
+  // again later shows again.
+  _pruneRemoved() {
+    if (!this._removed.size) return;
+    const listed = new Set((this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id));
+    for (const [id, answered] of this._removed) {
+      if (answered && !listed.has(id)) this._removed.delete(id);
     }
   }
 
@@ -523,7 +559,7 @@ class YouTubeFeedCard extends HTMLElement {
     const until = Date.now() + OPEN_WAIT_MS;
     while (closed() && Date.now() < until) await new Promise((res) => setTimeout(res, 500));
     if (closed()) {
-      this._showToast(`YouTube did not open on ${this._playerName(target)}. Try again.`);
+      this._showToast(`YouTube did not open on ${this._playerName(target)}. Try again.`, true);
       return false;
     }
     // The app answers before it is ready for a list.
@@ -588,13 +624,13 @@ class YouTubeFeedCard extends HTMLElement {
         await this._hass.callWS({ type: "todo/item/move", entity_id: queueId, uid: id, ...(prev ? { previous_uid: prev } : {}) });
         this._showToast("Moved in the queue");
       } catch (err) {
-        this._showToast(err.message || String(err));
+        this._showToast(err.message || String(err), true);
         this._setQueue({ id: queueId, items });
         this._renderLive();
       }
       return;
     }
-    const ids = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id);
+    const ids = this._laterItems().map((i) => i.id);
     const order = ids.filter((v) => v !== id);
     const at = order.indexOf(targetId) + (before ? 0 : 1);
     order.splice(at, 0, id);
@@ -607,8 +643,11 @@ class YouTubeFeedCard extends HTMLElement {
     this._render();
   }
 
-  _showToast(text) {
+  // An error stays its full time: the next call's "done" does not cover it.
+  _showToast(text, error = false) {
+    if (this._toast && this._toastError && !error) return;
     this._toast = text;
+    this._toastError = error;
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       this._toast = null;
@@ -624,24 +663,29 @@ class YouTubeFeedCard extends HTMLElement {
 
   // Show or hide one item's action icons without redrawing the list.
   _pick(id) {
-    const root = this.shadowRoot;
-    const old = this._picked;
     this._picked = id;
-    for (const itemId of [old, id]) {
-      if (!itemId) continue;
-      const thumb = [...root.querySelectorAll(".thumb[data-id]")].find((t) => t.dataset.id === itemId);
-      const el = thumb?.closest(".item");
-      if (!el) continue;
-      el.querySelector(".ov")?.remove();
-      const on = itemId === id;
-      el.classList.toggle("picked", on);
-      thumb.setAttribute("aria-expanded", String(on));
-      if (on) {
-        const item = this._items().find((i) => i.id === itemId);
-        if (item) el.insertAdjacentHTML("beforeend", this._overlay(item));
-      }
+    this._syncOverlay();
+    this._titles(this.shadowRoot);
+    this._applyBusy();
+  }
+
+  // The picked item, and only it, has its action icons.
+  _syncOverlay() {
+    for (const el of this.shadowRoot.querySelectorAll(".feed > .item")) {
+      const thumb = el.querySelector(".thumb");
+      const on = thumb.dataset.id === this._picked;
+      const old = el.querySelector(".ov");
+      if (!on && !old) continue;
+      const item = on && this._items().find((i) => i.id === this._picked);
+      const html = item ? this._overlay(item) : "";
+      if (old && old._html === html) continue;
+      old?.remove();
+      el.classList.toggle("picked", !!item);
+      thumb.setAttribute("aria-expanded", String(!!item));
+      if (!item) continue;
+      el.insertAdjacentHTML("beforeend", html);
+      el.querySelector(".ov")._html = html;
     }
-    this._titles(root);
   }
 
   // Every button and link gets hover text: its label, else its words. Icon
@@ -657,6 +701,12 @@ class YouTubeFeedCard extends HTMLElement {
     if (!el) return;
     const act = el.dataset.act;
     const id = el.dataset.id;
+    if (LEAVE_ACTS.has(act) && this._hover()) {
+      // The second half of a double-click acts on nothing: at most it opens the
+      // icons of the video that slid under the pointer.
+      if (ev.detail > 1) return;
+      this._still = { x: ev.clientX, y: ev.clientY };
+    }
     const items = this._items();
     const item = items.find((i) => i.id === id);
     const player = this._players().find((p) => p.entity === el.dataset.player);
@@ -692,24 +742,24 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "remove":
         this._pick(null);
-        this._call("youtube_account", "remove_from_watch_later", { videos: [id] }, "Removed from Watch Later");
+        this._leaveLater([id], "Removed from Watch Later");
         break;
       case "later-next":
         this._laterNext();
         break;
       case "clean":
         this._confirm = true;
-        this._renderClean();
+        this._render();
         break;
       case "clean-cancel":
         this._confirm = false;
-        this._renderClean();
+        this._render();
         break;
       case "clean-yes": {
         // Exactly the videos the question counted, not a fresh pick on the server.
         const ids = this._finished().map((i) => i.id);
         this._confirm = false;
-        this._call("youtube_account", "remove_from_watch_later", { videos: ids }, `Removed ${ids.length} from Watch Later`);
+        this._leaveLater(ids, `Removed ${ids.length} from Watch Later`);
         break;
       }
       case "refresh":
@@ -735,8 +785,8 @@ class YouTubeFeedCard extends HTMLElement {
         this._playMedia(item?.video_id, "next", "First video plays next");
         break;
       case "watched":
-        this._picked = null;
-        this._call("youtube_account", "mark_watched", { video: id }, "Marked watched");
+        this._pick(null);
+        this._leaveHome(id, () => this._call("youtube_account", "mark_watched", { video: id }, "Marked watched", null));
         break;
       case "pick":
         this._pick(this._picked === id ? null : id);
@@ -746,7 +796,7 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "save":
         this._pick(null);
-        this._leaveHome(id, () => this._call("youtube_account", "add_to_watch_later", { video: id }, "Saved to Watch Later"));
+        this._leaveHome(id, () => this._call("youtube_account", "add_to_watch_later", { video: id }, "Saved to Watch Later", null));
         break;
       case "resume":
         this._call("youtube_on_tv", "resume", { entity_id: player.entity }, `Resuming on ${this._playerName(player)}`);
@@ -781,10 +831,15 @@ class YouTubeFeedCard extends HTMLElement {
     return this._config.watch_later || DEFAULT_WATCH_LATER;
   }
 
+  // Watch Later without the videos removed here.
+  _laterItems() {
+    return (this._state(this._watchLaterId())?.attributes?.items || []).filter((i) => !this._removed.has(i.id));
+  }
+
   // The items on show: the feed, or Watch Later (its videos have no kind).
   _items() {
     if (this._filter === "later") {
-      const items = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => ({ ...i, kind: "video", later: true }));
+      const items = this._laterItems().map((i) => ({ ...i, kind: "video", later: true }));
       // A drag's new order shows until the account answers.
       if (!this._laterOrder) return items;
       const byId = new Map(items.map((i) => [i.id, i]));
@@ -794,11 +849,11 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   _inWatchLater(id) {
-    return (this._state(this._watchLaterId())?.attributes?.items || []).some((i) => i.id === id);
+    return this._laterItems().some((i) => i.id === id);
   }
 
   // Home leaves out what has a place of its own: Watch Later, the queue, and
-  // what was queued or saved on this visit.
+  // what was queued, saved or marked watched on this visit.
   _offHome() {
     const later = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id);
     return new Set([...later, ...this._queueVideos(), ...this._gone]);
@@ -813,7 +868,7 @@ class YouTubeFeedCard extends HTMLElement {
     // An idle TV keeps its old queue, which a fresh start replaces.
     const queued = new Set((playing ? this._queue?.items || [] : [])
       .filter((i) => i.status !== "completed").map((i) => String(i.uid).split("~")[0]));
-    return (this._state(this._watchLaterId())?.attributes?.items || [])
+    return this._laterItems()
       .filter((i) => i.percent < this._config.clean_percent && i.id !== playing && !queued.has(i.id))
       .map((i) => i.id).slice(0, LIST_LIMIT);
   }
@@ -836,7 +891,7 @@ class YouTubeFeedCard extends HTMLElement {
   // Watch Later goes on after the playing video; with nothing playing, it starts.
   _laterNext() {
     const target = this._targetPlayer();
-    if (!target) return this._showToast("No YouTube on TV player found");
+    if (!target) return this._showToast("No YouTube on TV player found", true);
     const s = this._state(target.entity);
     const playing = ["playing", "paused", "buffering"].includes(s?.state) ? s.attributes.media_content_id : null;
     const follow = (on) => this._call("youtube_account", "follow_watch_later", { entity_id: target.entity, follow: on }, null, "player");
@@ -861,39 +916,62 @@ class YouTubeFeedCard extends HTMLElement {
       if (await play(ids, `${ids.length} ${ids.length === 1 ? "video" : "videos"}`)) return true;
       const why = this._toast;
       await follow(false);
-      this._showToast(why);
+      this._showToast(why, true);
       return false;
     });
   }
 
   // Rendering
 
+  // Draws the frame once per layout, then changes only what differs in it.
   _render() {
     if (!this.shadowRoot || !this._hass) return;
     this._grid = this._isGrid();
     this._side = this._hasSide();
-    this._shown = this._mode();
     const feed = this._state(this._config.feed || DEFAULT_FEED);
     const root = this.shadowRoot;
     if (!feed) {
+      this._shown = this._mode();
       root.innerHTML = `${this._style()}<ha-card><div class="empty">No YouTube account yet. Add one: Settings &gt; Devices &amp; services &gt; Add integration &gt; YouTube Account.</div></ha-card>`;
       return;
     }
-    const scroll = root.querySelector(".feed")?.scrollTop;
+    const mode = this._mode();
+    if (this._shown !== mode || !root.querySelector(".feed")) {
+      this._shown = mode;
+      this._frame(root);
+    }
+    // Another filter is another list: no place to keep.
+    const same = this._shownFilter === this._filter;
+    this._shownFilter = this._filter;
+    const draw = () => {
+      this._part(".live-head", this._header(feed));
+      this._liveParts();
+      this._part(".live-filters", this._filters(feed));
+      this._patchFeed();
+      this._syncOverlay();
+    };
+    if (same) this._steady(draw);
+    else draw();
+    this._titles(root);
+    this._applyBusy();
+    this._mountNpCards();
+  }
+
+  _frame(root) {
+    const live = '<div class="live-continue"></div><div class="live-np"></div><div class="np-cards"></div><div class="live-queue"></div>';
     root.innerHTML = `${this._style()}<ha-card class="${this._side ? "wide" : "narrow"}">
       <div class="layout">
         <div class="main">
-          ${this._header(feed)}
-          <div class="settings-slot">${this._settingsPanel()}</div>
-          ${this._side ? "" : `<div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="np-cards"></div><div class="live-queue">${this._queuePanel()}</div>`}
-          ${this._filters(feed)}
-          <div class="feed ${this._grid ? "grid" : "list"}" ${this._filter === "later" ? 'data-drag-list="later"' : ""}>${this._feedItems()}</div>
+          <div class="live-head"></div>
+          <div class="settings-slot"></div>
+          ${this._side ? "" : live}
+          <div class="live-filters"></div>
+          <div class="feed ${this._grid ? "grid" : "list"}"></div>
         </div>
-        ${this._side ? `<aside class="side"><div class="live-continue">${this._continue()}</div><div class="live-np">${this._nowPlaying()}</div><div class="np-cards"></div><div class="live-queue">${this._queuePanel()}</div></aside>` : ""}
+        ${this._side ? `<aside class="side">${live}</aside>` : ""}
       </div>
-      <div class="toast-slot">${this._toast ? `<div class="toast" role="status">${esc(this._toast)}</div>` : ""}</div>
+      <div class="toast-slot"></div>
     </ha-card>`;
-    this._titles(root);
     const card = root.querySelector("ha-card");
     card.addEventListener("click", (ev) => this._onClick(ev));
     card.addEventListener("pointerdown", (ev) => this._dragStart(ev));
@@ -901,15 +979,21 @@ class YouTubeFeedCard extends HTMLElement {
       if (this._settings && ev.target.matches?.(".settings input")) this._settings.value = ev.target.value;
     });
     // With a mouse, a video's actions show while the pointer is on it.
-    card.addEventListener("mouseover", (ev) => {
+    // After a click that took a tile away, only once the pointer moves again.
+    const hover = (ev) => {
       if (!this._hover()) return;
+      const s = this._still;
+      if (s && Math.hypot(ev.clientX - s.x, ev.clientY - s.y) < 6) return;
+      this._still = null;
       const id = ev.target.closest?.(".item")?.querySelector(".thumb")?.dataset.id ?? null;
       if (id !== this._picked) this._pick(id);
-    });
+    };
+    card.addEventListener("mouseover", hover);
+    card.addEventListener("mousemove", hover);
     card.addEventListener("mouseleave", () => {
       if (this._hover() && this._picked) this._pick(null);
     });
-    root.querySelector("ha-card").addEventListener("keydown", (ev) => {
+    card.addEventListener("keydown", (ev) => {
       if (ev.key === "Enter" && ev.target.matches?.(".settings input")) {
         ev.preventDefault();
         this._saveSettings();
@@ -920,9 +1004,79 @@ class YouTubeFeedCard extends HTMLElement {
         this._onClick(ev);
       }
     });
-    if (scroll) root.querySelector(".feed").scrollTop = scroll;
-    this._tickNp();
-    this._mountNpCards();
+    this._renderSettings();
+    this._renderToast();
+  }
+
+  // Sets one part of the frame when its HTML differs from what it shows.
+  _part(sel, html) {
+    const el = this.shadowRoot.querySelector(sel);
+    if (!el || el._html === html) return;
+    const top = el.querySelector(".queue")?.scrollTop;
+    el.innerHTML = html;
+    el._html = html;
+    if (top) {
+      const queue = el.querySelector(".queue");
+      if (queue) queue.scrollTop = top;
+    }
+  }
+
+  // Brings the feed to its new rows. A row that did not change keeps its element
+  // (and its loaded picture); a changed one keeps its picture.
+  _patchFeed() {
+    const feed = this.shadowRoot.querySelector(".feed");
+    if (this._filter === "later") feed.dataset.dragList = "later";
+    else delete feed.dataset.dragList;
+    const old = new Map([...feed.children].map((el) => [el._key, el]));
+    const rows = this._feedRows();
+    const keys = new Set(rows.map((r) => r.key));
+    for (const [key, el] of old) if (!keys.has(key)) el.remove();
+    let at = feed.firstElementChild;
+    for (const { key, html } of rows) {
+      let el = old.get(key);
+      if (el?._html !== html) {
+        const box = document.createElement("div");
+        box.innerHTML = html;
+        const next = box.firstElementChild;
+        next._key = key;
+        next._html = html;
+        const img = el?.querySelector(".thumb > img");
+        const fresh = next.querySelector(".thumb > img");
+        if (img && fresh && img.getAttribute("src") === fresh.getAttribute("src")) fresh.replaceWith(img);
+        if (el) {
+          if (at === el) at = next;
+          el.replaceWith(next);
+        }
+        el = next;
+      }
+      if (el === at) at = at.nextElementSibling;
+      else feed.insertBefore(el, at);
+    }
+  }
+
+  // Runs a redraw with the first video in view staying where it is. Browsers with
+  // scroll anchoring do this themselves; older Safari has none.
+  _steady(draw) {
+    if (window.CSS?.supports?.("overflow-anchor", "auto")) return draw();
+    const box = this._scroller();
+    if (!box?.scrollTop) return draw();
+    const top = box === document.scrollingElement ? 0 : box.getBoundingClientRect().top;
+    const seen = [...this.shadowRoot.querySelectorAll(".feed > .item")]
+      .map((el) => ({ el, y: el.getBoundingClientRect() }))
+      .filter(({ y }) => y.bottom > top && y.top < window.innerHeight);
+    draw();
+    // None: no video was in view, or none of those is left.
+    const kept = seen.find(({ el }) => el.isConnected);
+    if (kept) box.scrollTop += kept.el.getBoundingClientRect().top - kept.y.top;
+  }
+
+  // The element that scrolls the card: a pop-up's own box, or the page.
+  _scroller() {
+    for (let el = this; el; el = el.assignedSlot || el.parentNode || el.host) {
+      if (!(el instanceof Element) || el.scrollHeight <= el.clientHeight) continue;
+      if (/auto|scroll/.test(getComputedStyle(el).overflowY)) return el;
+    }
+    return document.scrollingElement;
   }
 
   // Cards under Now playing (config now_playing_cards: a list of card configs, such
@@ -987,35 +1141,21 @@ class YouTubeFeedCard extends HTMLElement {
     </div>`;
   }
 
-  _renderClean() {
-    const el = this.shadowRoot?.querySelector(".clean");
-    if (!el) return this._render();
-    el.outerHTML = this._cleanBar();
-    this._titles(this.shadowRoot);
-  }
-
   // Redraw only the parts that follow the players and the last session.
   _renderLive() {
     const root = this.shadowRoot;
-    if (!root?.querySelector("ha-card")) return this._render();
-    const parts = [
-      [".live-continue", () => this._continue()],
-      [".live-np", () => this._nowPlaying()],
-      [".live-queue", () => this._queuePanel()],
-    ];
-    for (const [sel, html] of parts) {
-      const el = root.querySelector(sel);
-      if (!el) continue;
-      const next = html();
-      if (el._html !== next) {
-        el.innerHTML = next;
-        el._html = next;
-      }
-    }
+    if (!root?.querySelector(".feed")) return this._render();
+    this._steady(() => this._liveParts());
     this._titles(root);
     this._applyBusy();
-    this._tickNp();
     this._syncQueue();
+  }
+
+  _liveParts() {
+    this._part(".live-continue", this._continue());
+    this._part(".live-np", this._nowPlaying());
+    this._part(".live-queue", this._queuePanel());
+    this._tickNp(); // fills the clock, which adds a line
   }
 
   // The option as saved here wins until the sensor reports the same number.
@@ -1055,7 +1195,7 @@ class YouTubeFeedCard extends HTMLElement {
   _filters(feed) {
     const shorts = feed.attributes.shorts_hidden;
     const later = this._filter === "later";
-    const count = this._state(this._watchLaterId())?.attributes?.items?.length;
+    const count = this._laterItems().length;
     const name = (key, label) => (key === "later" && count ? `${label} ${count}` : label);
     return `<div class="chips">${FILTERS.map(([key, label]) => `<button class="chip ${this._filter === key ? "on" : ""}" data-act="filter" data-filter="${key}">${name(key, label)}</button>`).join("")}
       ${shorts && !later ? `<span class="muted">${shorts} Shorts hidden</span>` : ""}</div>
@@ -1081,27 +1221,30 @@ class YouTubeFeedCard extends HTMLElement {
     </div>`;
   }
 
-  _feedItems() {
+  // The feed as rows, each with a key that stays with its video.
+  _feedRows() {
     const later = this._filter === "later";
     const off = later ? new Set() : this._offHome();
     const items = this._items()
       .filter((i) => later || this._filter === "all" || i.kind === this._filter)
       .filter((i) => !off.has(i.id));
     const more = !later && this._state(this._config.feed || DEFAULT_FEED)?.attributes?.more
-      ? `<button class="act more" data-act="more" ${this._busyAttr("account")}>More videos</button>`
-      : "";
+      ? [{ key: "more", html: `<button class="act more" data-act="more" ${this._busyAttr("account")}>More videos</button>` }]
+      : [];
     if (!items.length) {
       const unread = later && this._state(this._watchLaterId())?.state === "unknown";
-      return `<div class="empty">${unread ? "Watch Later is not read yet. Try Refresh." : "Nothing here. Try Refresh."}</div>${more}`;
+      return [{ key: "empty", html: `<div class="empty">${unread ? "Watch Later is not read yet. Try Refresh." : "Nothing here. Try Refresh."}</div>` }, ...more];
     }
-    return items.map((i) => {
+    const seen = new Map();
+    const rows = items.map((i) => {
+      const n = seen.get(i.id) || 0;
+      seen.set(i.id, n + 1);
       const list = i.kind !== "video";
       const badge = i.kind === "mix" ? "MIX" : i.kind === "playlist" ? "PLAYLIST" : i.live ? "LIVE" : clock(i.duration);
       const sub = i.kind === "mix" ? "YouTube Mix" : [i.channel, i.details].filter(Boolean).map(esc).join(" &middot; ");
       const watched = i.percent > 0 ? `<div class="watched" aria-label="${i.percent}% watched"><span style="width:${Math.min(100, i.percent)}%"></span></div>` : "";
-      const picked = this._picked === i.id;
-      return `<div class="item ${esc(i.kind)} ${picked ? "picked" : ""}" ${later ? `data-drag-id="${esc(i.id)}"` : ""}>
-        <div class="thumb ${list ? "stack" : ""}" data-act="pick" data-id="${esc(i.id)}" role="button" tabindex="0" aria-expanded="${picked}" aria-label="Actions for ${esc(i.title || i.id)}">
+      const html = `<div class="item ${esc(i.kind)}" ${later ? `data-drag-id="${esc(i.id)}"` : ""}>
+        <div class="thumb ${list ? "stack" : ""}" data-act="pick" data-id="${esc(i.id)}" role="button" tabindex="0" aria-expanded="false" aria-label="Actions for ${esc(i.title || i.id)}">
           ${i.thumbnail ? `<img src="${esc(i.thumbnail)}" alt="" loading="lazy">` : ""}
           ${badge ? `<span class="badge ${esc(i.kind)} ${i.live ? "live" : ""}">${esc(badge)}</span>` : ""}
           ${watched}
@@ -1111,16 +1254,17 @@ class YouTubeFeedCard extends HTMLElement {
           <div class="muted">${sub}</div>
         </div>
         ${later ? `<button class="drag" data-drag aria-label="Drag to move" data-tip="Drag to move">${ICON.drag}</button>` : ""}
-        ${picked ? this._overlay(i) : ""}
       </div>`;
-    }).join("") + more;
+      return { key: `${i.id}#${n}`, html };
+    });
+    return [...rows, ...more];
   }
 
   // The actions of one feed item, as icons on top of its thumbnail (the
   // whole row on a phone). Each icon's label says what it does.
   _overlay(i) {
     const btn = (act, icon, label, primary = false, id = i.id) =>
-      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${act === "play" ? "" : this._busyAttr(ACCOUNT_ACTS.has(act) ? "account" : "player")}>${icon}</button>`;
+      `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${act === "play" || ACCOUNT_ACTS.has(act) ? "" : this._busyAttr("player")}>${icon}</button>`;
     const here = `<a class="ov-btn" href="${esc(this._hereUrl(i.url))}" target="_blank" rel="noopener" aria-label="Play on this device" data-tip="Play on this device">${ICON.here}</a>`;
     let buttons;
     if (i.kind === "video") {
@@ -1275,6 +1419,7 @@ class YouTubeFeedCard extends HTMLElement {
       .np-cards:not(:empty) { margin: 8px 0 12px; }
       ha-card { position: relative; padding: 16px; overflow: hidden; }
       button, a.act { font: inherit; }
+      .live-head, .live-filters { display: contents; }
       .layout { display: flex; gap: 20px; }
       .main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
       .side { width: clamp(260px, 32%, 340px); flex-shrink: 0; display: flex; flex-direction: column; gap: 12px; }

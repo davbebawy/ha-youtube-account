@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+import asyncio
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate
 
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import EVENT_STATE_CHANGED
@@ -55,6 +57,26 @@ TV_STOP_MARGIN = timedelta(seconds=5)
 CACHE_VERSION = 1
 
 
+def _in_turn[**P, R](
+    func: Callable[Concatenate[YouTubeAccountCoordinator, P], Coroutine[Any, Any, R]],
+) -> Callable[Concatenate[YouTubeAccountCoordinator, P], Coroutine[Any, Any, R]]:
+    """Run the account's calls to YouTube one at a time, in the order asked.
+
+    Each starts from the cookies the last one left, and one that answers with a
+    whole list cannot put back what another changed meanwhile. Never call one
+    of these from another: the second would wait for the first forever.
+    """
+
+    @wraps(func)
+    async def in_turn(
+        self: YouTubeAccountCoordinator, *args: P.args, **kwargs: P.kwargs
+    ) -> R:
+        async with self.turn:
+            return await func(self, *args, **kwargs)
+
+    return in_turn
+
+
 def cache_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
     """Return the store that keeps an account's last feed read."""
     return Store(hass, CACHE_VERSION, f"{DOMAIN}.feed_cache.{entry_id}", private=True)
@@ -98,6 +120,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             always_update=False,
         )
         self.signed_in = True
+        self.turn = asyncio.Lock()
+        self._refreshing = asyncio.Lock()
         # Videos marked watched here; later reads leave them out too, in case
         # YouTube keeps them in the feed for a while.
         self._watched: set[str] = set()
@@ -174,6 +198,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         """Return the account's cookies.txt."""
         return self.config_entry.data[CONF_COOKIES]
 
+    @_in_turn
     async def _async_update_data(self) -> FeedState:
         try:
             items, refreshed, shorts, more = await self.hass.async_add_executor_job(
@@ -208,6 +233,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             self._unwatched(items), dt_util.utcnow(), shorts, watch_later, more
         )
 
+    @_in_turn
     async def async_load_more(self) -> None:
         """Add the feed's next page to the items; nothing at the end of the feed."""
         if self.data is None or self.data.more is None:
@@ -259,6 +285,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             if item.kind != "video" or item.id not in self._watched
         )
 
+    @_in_turn
     async def async_mark_watched(self, video_id: str) -> None:
         """Mark a video watched on the account and drop it from the feed."""
         try:
@@ -285,6 +312,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
                 replace(self.data, items=self._unwatched(self.data.items))
             )
 
+    @_in_turn
     async def async_add_to_watch_later(self, video_id: str) -> None:
         """Save a video to Watch Later on the account."""
         try:
@@ -472,6 +500,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         if self.data is not None:
             self.async_set_updated_data(replace(self.data, watch_later=tuple(items)))
 
+    @_in_turn
     async def _async_watch_later_call(
         self, func: Callable[..., tuple[Any, str]], *args: Any
     ) -> Any:
@@ -496,6 +525,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         self._store_cookies(refreshed)
         return result
 
+    @_in_turn
     async def async_remove_from_watch_later(
         self, video_ids: list[str] | None, min_percent: int | None
     ) -> list[str]:
@@ -564,13 +594,15 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         """
         if max_age is not None:
             max_age = max(max_age, self.min_refresh)
-        updated_at = self.data.updated_at if self.data else None
-        if (
-            max_age is None
-            or updated_at is None
-            or dt_util.utcnow() - updated_at >= max_age
-        ):
-            await self.async_refresh()
+        # The age is read after a refresh under way: cards opening together read once.
+        async with self._refreshing:
+            updated_at = self.data.updated_at if self.data else None
+            if (
+                max_age is None
+                or updated_at is None
+                or dt_util.utcnow() - updated_at >= max_age
+            ):
+                await self.async_refresh()
 
     async def async_expand(
         self, list_id: str, limit: int
