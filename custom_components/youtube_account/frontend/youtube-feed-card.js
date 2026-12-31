@@ -814,6 +814,7 @@ class YouTubeFeedCard extends HTMLElement {
           "move",
           { entity_id: el.dataset.from, target: player.entity },
           `Moved to ${this._playerName(player)}`,
+          "player", // waits for the new player to start
         );
         break;
       case "open":

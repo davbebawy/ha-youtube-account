@@ -17,7 +17,8 @@ from pytest_homeassistant_custom_component.typing import WebSocketGenerator
 from custom_components.youtube_account import youtube
 from custom_components.youtube_account.const import DOMAIN
 from custom_components.youtube_account.move import async_move
-from homeassistant.core import Context, HomeAssistant, ServiceCall
+from homeassistant.const import EVENT_CALL_SERVICE
+from homeassistant.core import Context, Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
@@ -61,7 +62,8 @@ class FakePanel:
         return await self.client.receive_json()
 
     async def command(self) -> dict:
-        return (await self.client.receive_json())["event"]
+        async with asyncio.timeout(3):
+            return (await self.client.receive_json())["event"]
 
 
 @pytest.fixture
@@ -81,6 +83,22 @@ def _tv(hass: HomeAssistant, state: str = "playing", **attributes) -> None:
         "media_player", "youtube_on_tv", "tv", suggested_object_id="youtube_on_tv"
     )
     hass.states.async_set(TV, state, attributes)
+
+
+def _takes(hass: HomeAssistant, player: str = PANEL) -> None:
+    """Let a player show the video that is sent to it, as a real one does."""
+
+    @callback
+    def take(event: Event) -> None:
+        data = event.data["service_data"]
+        if event.data["service"] != "play_media" or data["entity_id"] != player:
+            return
+        video = data["media_content_id"].split(",")[0]
+        hass.loop.call_soon(
+            hass.states.async_set, player, "playing", {"media_content_id": video}
+        )
+
+    hass.bus.async_listen(EVENT_CALL_SERVICE, take)
 
 
 async def _call(hass: HomeAssistant, domain: str, service: str, **data) -> None:
@@ -188,6 +206,8 @@ async def test_move_tv_to_panel_takes_the_queue(
         media_position_updated_at=dt_util.utcnow() - timedelta(seconds=10),
     )
     pause = async_mock_service(hass, "media_player", "media_pause")
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    _takes(hass)
     with (
         patch("custom_components.youtube_account.move.queued_on", return_value=[A]),
         patch(
@@ -201,6 +221,7 @@ async def test_move_tv_to_panel_takes_the_queue(
         "https://www.youtube.com/watch?v=OmmaHKzxtVw&list=TLGGx&t=60s"
     )
     assert [c.data["entity_id"] for c in pause] == [TV]
+    assert [c.data["entity_id"] for c in stop] == [TV]
 
 
 async def test_move_panel_to_tv_goes_on_in_watch_later(
@@ -214,8 +235,11 @@ async def test_move_panel_to_tv_goes_on_in_watch_later(
     _tv(hass, "idle")
     await panel.state(**PLAYING)
     play = async_mock_service(hass, "media_player", "play_media")
-    async_mock_service(hass, "media_player", "media_pause")
+    _takes(hass, TV)
     await _call(hass, DOMAIN, "move", entity_id=PANEL, target=TV)
+    # Quiet at once, closed when the TV has it.
+    assert await panel.command() == {"command": "pause"}
+    assert await panel.command() == {"command": "close"}
     # C is watched (92%), so it is left out.
     assert play[0].data["media_content_id"] == f"{B},dQw4w9WgXcQ"
     assert play[0].data["extra"]["position"] == 100
@@ -227,9 +251,18 @@ async def test_move_between_tvs_is_left_to_the_tvs(
     _tv(hass, media_content_id=A)
     other = er.async_get(hass).async_get_or_create("media_player", "youtube_on_tv", "2")
     hass.states.async_set(other.entity_id, "idle")
-    transfer = async_mock_service(hass, "youtube_on_tv", "transfer")
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    calls = []
+
+    async def transfer(call: ServiceCall) -> None:
+        calls.append(call.data)
+        assert not stop
+        hass.states.async_set(other.entity_id, "playing", {"media_content_id": A})
+
+    hass.services.async_register("youtube_on_tv", "transfer", transfer)
     await _call(hass, DOMAIN, "move", entity_id=TV, target=other.entity_id)
-    assert transfer[0].data == {"entity_id": TV, "target": other.entity_id}
+    assert calls == [{"entity_id": TV, "target": other.entity_id}]
+    assert [c.data["entity_id"] for c in stop] == [TV]
 
 
 async def test_bring_here(hass: HomeAssistant, panel: FakePanel) -> None:
@@ -238,10 +271,13 @@ async def test_bring_here(hass: HomeAssistant, panel: FakePanel) -> None:
     reply = await panel.client.receive_json()
     assert not reply["success"]
     _tv(hass, "paused", media_content_id=A)
-    async_mock_service(hass, "media_player", "media_pause")
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    _takes(hass)
     await panel.client.send_json_auto_id(ask)
     assert (await panel.command())["command"] == "open"
     assert (await panel.client.receive_json())["success"]
+    # A paused one closes too: its video is here now.
+    assert [c.data["entity_id"] for c in stop] == [TV]
 
 
 async def test_add_a_playlist_queues_its_videos(
@@ -273,7 +309,7 @@ async def test_move_keeps_a_place_near_the_end(
         media_position=7000,
         media_duration=7200,
     )
-    async_mock_service(hass, "media_player", "media_pause")
+    _takes(hass)
     await _call(hass, DOMAIN, "move", target=PANEL)
     assert (await panel.command())["value"].endswith("&t=7000s")
 
@@ -296,6 +332,7 @@ async def test_move_takes_the_place_the_tv_paused_at(
         hass.states.async_set(TV, "paused", {**playing, "media_position": 90})
 
     hass.services.async_register("media_player", "media_pause", pause)
+    _takes(hass)
     await _call(hass, DOMAIN, "move", target=PANEL)
     assert (await panel.command())["value"].endswith("&t=90s")
     assert calls == [TV]
@@ -346,6 +383,7 @@ async def test_move_goes_on_when_the_tv_does_not_pause(
         hass, "media_player", "media_pause", raise_exception=HomeAssistantError("no")
     )
     async_mock_service(hass, "media_player", "media_play")
+    _takes(hass)
     await _call(hass, DOMAIN, "move", target=PANEL)
     assert (await panel.command())["value"].endswith("&t=40s")
 
@@ -375,9 +413,157 @@ async def test_ad_place_is_not_the_videos(
         )
 
     hass.services.async_register("media_player", "media_pause", pause)
+    _takes(hass)
     with patch(
         "custom_components.youtube_account.move.last_watched",
         return_value={"video_id": A, "position": 300},
     ):
         await _call(hass, DOMAIN, "move", target=PANEL)
     assert (await panel.command())["value"].endswith("&t=300s")
+
+
+async def test_tv_that_does_not_take_the_video_leaves_the_panel_playing(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    await panel.state(**PLAYING)
+    # Has the video open from before, paused: that is not taking it.
+    _tv(hass, "paused", media_content_id=B)
+    async_mock_service(hass, "media_player", "play_media")
+    with (
+        patch("custom_components.youtube_account.move.TAKE_WAIT", 0.05),
+        pytest.raises(HomeAssistantError, match="did not start"),
+    ):
+        await _call(hass, DOMAIN, "move", entity_id=PANEL, target=TV)
+    assert await panel.command() == {"command": "pause"}
+    assert await panel.command() == {"command": "play"}
+
+
+async def test_panel_that_does_not_take_the_video_leaves_the_tv_playing(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    _tv(hass, media_content_id=A)
+    pause = async_mock_service(hass, "media_player", "media_pause")
+    play = async_mock_service(hass, "media_player", "media_play")
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    with (
+        patch("custom_components.youtube_account.move.PAUSE_WAIT", 0),
+        patch("custom_components.youtube_account.move.TAKE_WAIT", 0.05),
+        pytest.raises(HomeAssistantError, match="did not start"),
+    ):
+        await _call(hass, DOMAIN, "move", target=PANEL)
+    assert [c.data["entity_id"] for c in play] == [TV]
+    # The slow open is called off, or both would play.
+    assert [c.data["entity_id"] for c in stop] == [PANEL]
+    assert [c.data["entity_id"] for c in pause] == [TV]
+
+
+async def test_old_player_with_another_video_stays_open(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    _tv(hass, "paused", media_content_id=A)
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    task = hass.async_create_task(async_move(hass, None, PANEL, Context()))
+    assert (await panel.command())["command"] == "open"
+    _tv(hass, "playing", media_content_id=C)
+    await panel.state(status="playing", video=A)
+    await task
+    assert not stop
+
+
+async def test_old_player_that_cannot_close_is_no_error(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    _tv(hass, "paused", media_content_id=A)
+    async_mock_service(
+        hass, "media_player", "media_stop", raise_exception=HomeAssistantError("no")
+    )
+    _takes(hass)
+    await _call(hass, DOMAIN, "move", target=PANEL)
+
+
+async def test_moves_run_one_at_a_time(hass: HomeAssistant, panel: FakePanel) -> None:
+    """Moved away and straight back: the first move must not close the second's."""
+    await panel.state(**PLAYING)
+    _tv(hass, "idle")
+    play = async_mock_service(hass, "media_player", "play_media")
+    away = hass.async_create_task(async_move(hass, PANEL, TV, Context()))
+    assert await panel.command() == {"command": "pause"}
+    await panel.state(**{**PLAYING, "status": "paused"})
+    _tv(hass, "buffering", media_content_id=B)
+    back = hass.async_create_task(async_move(hass, TV, PANEL, Context()))
+    await asyncio.sleep(0.05)
+    assert [c.data["entity_id"] for c in play] == [TV]
+    _tv(hass, "playing", media_content_id=B)
+    await away
+    assert await panel.command() == {"command": "close"}
+    back.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await back
+
+
+async def test_second_bring_here_joins_the_first(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    """A second tap must not bring the next paused player's video."""
+    _tv(hass, "paused", media_content_id=A)
+    async_mock_service(hass, "media_player", "media_stop")
+    first = hass.async_create_task(async_move(hass, None, PANEL, Context()))
+    assert (await panel.command())["command"] == "open"
+    await async_move(hass, None, PANEL, Context())
+    assert not first.done()
+    await panel.state(status="playing", video=A)
+    await first
+    await panel.state(status="paused", video=A)
+    # Done: the next one counts again.
+    again = hass.async_create_task(async_move(hass, None, PANEL, Context()))
+    assert (await panel.command())["command"] == "open"
+    again.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await again
+
+
+async def test_failed_move_keeps_a_video_picked_meanwhile(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    _tv(hass, "paused", media_content_id=A)
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    pause = async_mock_service(hass, "media_player", "media_pause")
+    with patch("custom_components.youtube_account.move.TAKE_WAIT", 0.1):
+        task = hass.async_create_task(async_move(hass, None, PANEL, Context()))
+        await panel.command()
+        await panel.state(status="playing", video=C)
+        with pytest.raises(HomeAssistantError, match="did not start"):
+            await task
+    assert not stop
+    assert not pause
+
+
+async def test_loading_is_not_playing(hass: HomeAssistant, panel: FakePanel) -> None:
+    await panel.state(**PLAYING)
+    _tv(hass, "idle")
+    async_mock_service(hass, "media_player", "play_media")
+    with patch("custom_components.youtube_account.move.TAKE_WAIT", 0.1):
+        task = hass.async_create_task(async_move(hass, PANEL, TV, Context()))
+        assert await panel.command() == {"command": "pause"}
+        _tv(hass, "buffering", media_content_id=B)
+        with pytest.raises(HomeAssistantError, match="did not start"):
+            await task
+    assert await panel.command() == {"command": "play"}
+
+
+async def test_bring_here_answers_before_the_kiosk_gives_up(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    _tv(hass, "paused", media_content_id=A)
+    stop = async_mock_service(hass, "media_player", "media_stop")
+    with patch("custom_components.youtube_account.panel.ANSWER_WAIT", 0.05):
+        await panel.client.send_json_auto_id(
+            {"type": f"{DOMAIN}/panel/bring_here", "unit": "kitchen_portal"}
+        )
+        assert (await panel.command())["command"] == "open"
+        assert (await panel.client.receive_json())["success"]
+    assert not stop
+    # The move itself goes on.
+    await panel.state(status="playing", video=A)
+    await hass.async_block_till_done()
+    assert [c.data["entity_id"] for c in stop] == [TV]

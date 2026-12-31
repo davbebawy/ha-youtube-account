@@ -79,6 +79,9 @@
     "panel_no_next": {
       "message": "A panel cannot play a video next. Add it to the queue instead."
     },
+    "not_taken": {
+      "message": "{entity_id} did not start the video, so it stays where it was."
+    },
     "player_offline": {
       "message": "{entity_id} is not connected."
     }
@@ -217,7 +220,7 @@
     },
     "move": {
       "name": "Move to a player",
-      "description": "Plays the video another player has open here, at the same place and with its list, then pauses the other one.",
+      "description": "Plays the video another player has open here, at the same place and with its list. The other one closes once the video plays here; if it does not start, the other one plays on.",
       "fields": {
         "entity_id": {
           "name": "From",

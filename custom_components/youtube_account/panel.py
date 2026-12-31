@@ -8,8 +8,10 @@ stored. The subscription ending makes the player unavailable.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from datetime import datetime
+import logging
 from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -31,6 +33,9 @@ DATA_PANELS: HassKey[dict[str, Panel]] = HassKey(f"{DOMAIN}_panels")
 SIGNAL_NEW_PANEL = f"{DOMAIN}_new_panel"
 UNIQUE_ID_PREFIX = "panel_"
 WATCH_LATER = "WL"
+# Kiosk Satellite gives up on a call after 25 s; a panel that starts YouTube
+# first can take longer to play.
+ANSWER_WAIT = 20
 
 _text = vol.All(cv.string, vol.Length(max=300))
 _id = vol.Match(r"^[A-Za-z0-9_-]{0,64}$")
@@ -203,8 +208,29 @@ async def ws_bring_here(
     if entity_id is None:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Connect first")
         return
+    move = hass.async_create_task(
+        async_move(hass, None, entity_id, connection.context(msg)),
+        f"{DOMAIN} bring here {msg['unit']}",
+    )
+    answered = False
+
+    @callback
+    def ended(task: asyncio.Task[None]) -> None:
+        # Read here too: after the answer below nothing else does.
+        if not task.cancelled() and (err := task.exception()) is not None:
+            LOGGER.log(
+                logging.WARNING if answered else logging.DEBUG,
+                "Bring here on %s failed: %s",
+                msg["unit"],
+                err,
+            )
+
+    move.add_done_callback(ended)
     try:
-        await async_move(hass, None, entity_id, connection.context(msg))
+        await asyncio.wait({move}, timeout=ANSWER_WAIT)
+        answered = not move.done()
+        if not answered:
+            move.result()
     except HomeAssistantError as err:
         connection.send_error(
             msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, str(err)

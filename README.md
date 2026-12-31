@@ -65,7 +65,7 @@ A Kiosk Satellite panel with the `panel-youtube` plugin (0.5.0 or later) becomes
 
 - A panel opens a list by its id, so Watch Later there is the live list, not a copy. A list of other videos goes as one of YouTube's temporary lists (`watch_videos`).
 - `WL` as media goes on with Watch Later at its first unwatched video. `enqueue: add` adds to the panel's own queue; `next` is refused.
-- `youtube_account.move` moves the open video, its place and its list between any two players (panel or TV) and pauses the first. Without `entity_id` it takes the one that plays, else the last one paused. The panel's **Bring YouTube here** action calls the same.
+- `youtube_account.move` moves the open video, its place and its list between any two players (panel or TV). The first pauses, and closes once the other one reads playing on that video (YouTube itself stays open there). No start within 30 s: the action fails and the first plays on. One move runs at a time; a second **Bring YouTube here** on the same panel meanwhile does nothing. Without `entity_id` it takes the one that plays, else the last one paused. The panel's **Bring YouTube here** action calls the same.
 - `follow_watch_later` is for TVs only.
 
 ## Media source
