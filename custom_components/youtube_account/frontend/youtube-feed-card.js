@@ -13,9 +13,11 @@
  * .add_to_watch_later and .remove_from_watch_later. Play, Next and Queue
  * call youtube_account.play, which expands a Mix or playlist and calls
  * media_player.play_media on the YouTube on TV player. Resume on a TV
- * calls youtube_on_tv.resume, Move to calls youtube_account.move.
- * Join lets another wall panel play the same in sync (media_player.join on the
- * group's leader); Unjoin takes one out.
+ * calls youtube_on_tv.resume, Move here calls youtube_account.move.
+ * The button on top of Now playing names the player and opens the list of all
+ * players (_deviceList): a tap on a name controls that one, Move here sends the
+ * video there, and Sync lets another wall panel play it in sync
+ * (media_player.join on the group's leader; Synced takes it out again).
  * Play on a Watch Later video plays it and queues the videos below it (up
  * to 50 in all), sent to the player as one list. With YouTube closed on a
  * player that has an open action, every play opens YouTube first and waits
@@ -106,7 +108,14 @@ const isIOS = () =>
   /iPhone|iPad|iPod/.test(navigator.userAgent) ||
   (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
+const line = (paths, size = 22) => `<svg viewBox="0 0 24 24" width="${size}" height="${size}" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 const ICON = {
+  panel: line('<rect x="3" y="5" width="18" height="12" rx="2"/><path d="M9 21h6"/>'),
+  tv: line('<rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/>'),
+  laptop: line('<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 20h20"/>'),
+  chevron: line('<path d="M6 9l6 6 6-6"/>', 18),
+  check: line('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 16),
+  close: line('<path d="M6 6l12 12M18 6L6 18"/>'),
   play: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l9 7-9 7z"/><path d="M19 5v14"/></svg>',
   add: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>',
@@ -126,6 +135,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._picked = null;
     this._busy = this._busy || new Map(); // scope ("player", the TV, or "account") to its number of running holds
     this._playPick = this._playPick || 0; // counts plays asked for; only the newest is sent
+    this._joining = this._joining || new Set(); // panels asked to join a group, not answered yet
     this._opening = this._opening || new Map(); // player entity to its open of YouTube under way
     this._toast = null;
     this._confirm = false;
@@ -183,6 +193,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._observer?.disconnect();
     clearInterval(this._tick);
     this._unsubQueue();
+    this._closeDevices();
   }
 
   getCardSize() {
@@ -245,19 +256,138 @@ class YouTubeFeedCard extends HTMLElement {
     return members.map((id) => this._players().find((p) => p.entity === id) || { entity: id });
   }
 
-  // Only panels play in sync, and one that is off the network cannot join.
-  _syncButtons(player) {
-    if (!this._isPanel(player)) return "";
+  _offline(player) {
+    return ["unavailable", "unknown"].includes(this._state(player.entity)?.state);
+  }
+
+  // A video is open there, playing or paused.
+  _inUse(player) {
+    const s = this._state(player.entity);
+    return !!s?.attributes?.media_content_id && !["off", "idle", "standby", "unavailable", "unknown"].includes(s.state);
+  }
+
+  _deviceIcon(player) {
+    if (this._isPanel(player)) return ICON.panel;
+    return /mac|laptop|computer|\bpc\b/i.test(this._playerName(player)) ? ICON.laptop : ICON.tv;
+  }
+
+  // The button that names where it plays and opens the list of players.
+  _devicePill(player) {
     const group = this._group(player);
-    const leader = group[0] || player;
-    const inGroup = (o) => o.entity === player.entity || group.some((g) => g.entity === o.entity);
-    const free = this._players().filter(
-      (o) => this._isPanel(o) && !inGroup(o) && !["unavailable", "unknown"].includes(this._state(o.entity)?.state),
-    );
-    const button = (act, label, o, lead = "") =>
-      `<button class="act" data-act="${act}" ${lead}data-player="${esc(o.entity)}" ${this._busyAttr("player")}>${label} ${esc(this._playerName(o))}</button>`;
-    return free.map((o) => button("join", "Join", o, `data-lead="${esc(leader.entity)}" `)).join("")
-      + group.slice(1).map((o) => button("unjoin", "Unjoin", o)).join("");
+    const names = (group.length ? group : [player]).map((g) => this._playerName(g));
+    const text = names.length > 2 ? `${names[0]} + ${names.length - 1} more` : names.join(" + ");
+    return `<button class="dev-pill" data-act="devices" aria-haspopup="dialog" title="${esc(names.join(", "))}">${this._deviceIcon(player)}<span>${esc(text)}</span>${ICON.chevron}</button>`;
+  }
+
+  // Every player once, with all that can be done with it. What plays comes first,
+  // this player and its group on top; the ones off the network fold into one line.
+  _deviceList() {
+    const p = this._targetPlayer();
+    if (!p) return "";
+    const group = this._group(p);
+    const inGroup = (o) => group.some((g) => g.entity === o.entity);
+    const rank = (o) => (inGroup(o) ? group.findIndex((g) => g.entity === o.entity) - 100 : o.entity === p.entity ? -1 : this._state(o.entity)?.state === "playing" ? 0 : 1);
+    // A member the card leaves out (hidden, exclude) can still be taken out of sync.
+    const known = this._players();
+    const all = [...known, ...group.filter((g) => !known.some((o) => o.entity === g.entity))];
+    const on = all.filter((o) => !this._offline(o));
+    const used = on.filter((o) => this._inUse(o) || inGroup(o)).sort((a, b) => rank(a) - rank(b));
+    const ready = on.filter((o) => !used.includes(o));
+    const off = all.filter((o) => this._offline(o));
+    const section = (title, list) => (list.length ? `<h3>${title}</h3>${list.map((o) => this._deviceRow(o, p, group)).join("")}` : "");
+    const folded = off.length
+      ? `<button class="dev-off" data-act="devices-off" aria-expanded="${!!this._showOff}">${off.length} offline ${ICON.chevron}</button>${this._showOff ? off.map((o) => `<div class="dev gone"><span class="dev-pick">${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${esc(this._playerName(o))}</span></span></span></div>`).join("") : ""}`
+      : "";
+    return section("Playing now", used) + section("Ready", ready) + folded;
+  }
+
+  _deviceRow(o, p, group) {
+    const at = group.findIndex((g) => g.entity === o.entity);
+    const a = this._state(o.entity)?.attributes || {};
+    const state = this._state(o.entity)?.state;
+    // A move ends what the source plays, so it waits for a join, and a join for it.
+    const joining = at <= 0 && this._joining.has(o.entity);
+    const leads = this._group(o)[0];
+    let note = state === "off" ? "YouTube is closed" : "Nothing playing";
+    if (joining) note = "Joining, this can take 45 s";
+    else if (leads && leads.entity !== o.entity) note = `In sync with ${this._playerName(leads)}`;
+    else if (this._inUse(o)) note = `${state === "paused" ? "Paused: " : ""}${a.media_title || a.media_content_id}`;
+    const id = `data-player="${esc(o.entity)}"`;
+    const name = esc(this._playerName(o));
+    let acts = "";
+    if (at > 0) {
+      acts = `<button class="dev-act on" data-act="unjoin" ${id} aria-label="Take ${name} out of sync" title="Take out of sync">${ICON.check}Synced</button>`;
+    } else if (at < 0 && o.entity !== p.entity && this._inUse(p)) {
+      acts = `<button class="dev-act" data-act="move" data-from="${esc(p.entity)}" ${id} aria-label="Move the video to ${name}" ${this._joining.size ? "disabled" : this._busyAttr("player")}>Move here</button>`;
+      if (this._isPanel(p) && this._isPanel(o)) {
+        acts += `<button class="dev-act" data-act="join" data-lead="${esc((group[0] || p).entity)}" ${id} aria-label="Play in sync on ${name}" ${joining ? "disabled" : this._busyAttr("player")}>${joining ? "Joining" : "Sync"}</button>`;
+      }
+    }
+    const here = o.entity === p.entity;
+    return `<div class="dev ${here ? "here" : ""} ${at >= 0 ? "synced" : ""}"><button class="dev-pick" data-act="target" ${id} ${here ? 'aria-current="true"' : ""}>${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${name}</span><span class="dev-note">${esc(note)}</span></span></button>${acts}</div>`;
+  }
+
+  _dialog() {
+    return this.shadowRoot?.querySelector("dialog.devices");
+  }
+
+  // A dialog, since it shows above everything: inside a pop-up a plain layer
+  // would be cut off at the pop-up's edge.
+  _openDevices() {
+    const dialog = this._dialog();
+    if (!dialog || dialog.open) return;
+    this._showOff = false;
+    dialog.showModal();
+    this._renderDevices();
+    this._placeDevices();
+    this._devicesGone = () => this._closeDevices();
+    this._devicesMoved = () => this._placeDevices();
+    window.addEventListener("popstate", this._devicesGone);
+    window.addEventListener("location-changed", this._devicesGone);
+    window.addEventListener("resize", this._devicesMoved);
+  }
+
+  _closeDevices() {
+    const dialog = this._dialog();
+    if (dialog?.open) dialog.close();
+    window.removeEventListener("popstate", this._devicesGone);
+    window.removeEventListener("location-changed", this._devicesGone);
+    window.removeEventListener("resize", this._devicesMoved);
+  }
+
+  // From the bottom on a phone, under its button (or above it) where there is room.
+  _placeDevices() {
+    const dialog = this._dialog();
+    const pill = this.shadowRoot.querySelector(".dev-pill")?.getBoundingClientRect();
+    if (!dialog?.open || !pill) return;
+    const sheet = window.innerWidth < 600 || window.innerHeight < 480;
+    dialog.classList.toggle("sheet", sheet);
+    dialog.style.cssText = "";
+    if (sheet) return;
+    const width = Math.min(Math.max(pill.width, 420), window.innerWidth - 32);
+    const below = window.innerHeight - pill.bottom - 24;
+    const above = pill.top - 24;
+    const under = below >= 360 || below >= above;
+    Object.assign(dialog.style, {
+      width: `${width}px`,
+      left: `${Math.min(Math.max(16, pill.left), window.innerWidth - 16 - width)}px`,
+      top: under ? `${pill.bottom + 8}px` : "auto",
+      bottom: under ? "auto" : `${window.innerHeight - pill.top + 8}px`,
+      maxHeight: `${under ? below : above}px`,
+    });
+  }
+
+  // Redrawn in place while open; the focused button keeps the focus.
+  _renderDevices() {
+    const dialog = this._dialog();
+    if (!dialog?.open) return;
+    const had = this.shadowRoot.activeElement?.dataset || {};
+    this._part(".dev-list", this._deviceList());
+    this._titles(dialog);
+    this._applyBusy();
+    if (!had.act || this.shadowRoot.activeElement?.dataset?.act) return;
+    const same = [...dialog.querySelectorAll("[data-act]")].filter((el) => el.dataset.player === had.player && !el.disabled);
+    (same.find((el) => el.dataset.act === had.act) || same[0])?.focus({ preventScroll: true });
   }
 
   // The last watched sensor belongs to YouTube on TV (resume is a TV action).
@@ -324,7 +454,7 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   _playerName(p) {
-    return p.name || this._state(p.entity)?.attributes?.friendly_name?.replace(/^YouTube on /, "") || p.entity;
+    return p.name || this._state(p.entity)?.attributes?.friendly_name?.replace(/^YouTube on | YouTube$/, "") || p.entity;
   }
 
   // The player every action goes to: picked on this visit, else the one
@@ -685,8 +815,8 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   _renderToast() {
-    const slot = this.shadowRoot?.querySelector(".toast-slot");
-    if (slot) slot.innerHTML = this._toast ? `<div class="toast" role="status">${esc(this._toast)}</div>` : "";
+    // Also in the list of players, which covers the card's own.
+    for (const slot of this.shadowRoot?.querySelectorAll(".toast-slot") || []) slot.innerHTML = this._toast ? `<div class="toast" role="status">${esc(this._toast)}</div>` : "";
   }
 
   // Show or hide one item's action icons without redrawing the list.
@@ -739,9 +869,20 @@ class YouTubeFeedCard extends HTMLElement {
     const item = items.find((i) => i.id === id);
     const player = this._players().find((p) => p.entity === el.dataset.player);
     switch (act) {
+      case "devices":
+        this._openDevices();
+        break;
+      case "devices-close":
+        this._closeDevices();
+        break;
+      case "devices-off":
+        this._showOff = !this._showOff;
+        this._renderDevices();
+        break;
       case "target":
         this._choice = this._target = el.dataset.player;
         this._save("target", this._target);
+        this._closeDevices();
         this._renderLive();
         this._syncOverlay(); // open icons depend on the player
         break;
@@ -832,6 +973,7 @@ class YouTubeFeedCard extends HTMLElement {
         else this._call("youtube_on_tv", "resume", { entity_id: player.entity }, `Resuming on ${this._playerName(player)}`);
         break;
       case "move":
+        this._closeDevices();
         this._call(
           "youtube_account",
           "move",
@@ -843,12 +985,7 @@ class YouTubeFeedCard extends HTMLElement {
       case "join": // the panel wakes and starts YouTube first: up to 45 s
         // The one that joins starts to play last: stay on this player.
         this._choice = this._target = this._targetPlayer().entity;
-        this._call(
-          "media_player",
-          "join",
-          { entity_id: el.dataset.lead, group_members: [el.dataset.player] },
-          `${this._playerName(player)} joined`,
-        );
+        this._join(player, el.dataset.lead);
         break;
       case "unjoin":
         this._call("media_player", "unjoin", { entity_id: el.dataset.player }, `${this._playerName(player || { entity: el.dataset.player })} left the group`);
@@ -858,6 +995,16 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       default:
     }
+  }
+
+  // The list stays open, so more screens can join meanwhile: a join holds only
+  // its own button.
+  async _join(player, lead) {
+    this._joining.add(player.entity);
+    this._renderDevices();
+    await this._call("media_player", "join", { entity_id: lead, group_members: [player.entity] }, `${this._playerName(player)} plays in sync`, null);
+    this._joining.delete(player.entity);
+    this._renderDevices();
   }
 
   // A youtube.com link for this device: through the configured iOS browser
@@ -1004,6 +1151,8 @@ class YouTubeFeedCard extends HTMLElement {
 
   _frame(root) {
     const live = '<div class="live-continue"></div><div class="live-np"></div><div class="np-cards"></div><div class="live-queue"></div>';
+    const open = this._dialog()?.open;
+    this._closeDevices();
     root.innerHTML = `${this._style()}<ha-card class="${this._side ? "wide" : "narrow"}">
       <div class="layout">
         <div class="main">
@@ -1016,7 +1165,26 @@ class YouTubeFeedCard extends HTMLElement {
         ${this._side ? `<aside class="side">${live}</aside>` : ""}
       </div>
       <div class="toast-slot"></div>
+      <dialog class="devices" aria-label="Play on">
+        <div class="dev-head"><h2>Play on</h2><button class="icon" data-act="devices-close" aria-label="Close">${ICON.close}</button></div>
+        <div class="dev-list"></div>
+        <div class="toast-slot"></div>
+      </dialog>
     </ha-card>`;
+    const dialog = this._dialog();
+    dialog.addEventListener("click", (ev) => {
+      if (ev.target !== dialog) return;
+      const box = dialog.getBoundingClientRect(); // its own edge is not beside it
+      if (ev.clientX < box.left || ev.clientX > box.right || ev.clientY < box.top || ev.clientY > box.bottom) this._closeDevices();
+    });
+    dialog.addEventListener("close", () => {
+      if (!this._dialog()?.open) this._closeDevices(); // Escape: drops the listeners
+    });
+    // Escape closes the list, not the pop-up around the card too.
+    dialog.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") ev.stopPropagation();
+    });
+    if (open) setTimeout(() => this._openDevices()); // once its button is drawn
     const card = root.querySelector("ha-card");
     card.addEventListener("click", (ev) => this._onClick(ev));
     card.addEventListener("pointerdown", (ev) => this._dragStart(ev));
@@ -1201,6 +1369,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._part(".live-np", this._nowPlaying());
     this._part(".live-queue", this._queuePanel());
     this._tickNp(); // fills the clock, which adds a line
+    this._renderDevices();
   }
 
   // The option as saved here wins until the sensor reports the same number.
@@ -1380,42 +1549,26 @@ class YouTubeFeedCard extends HTMLElement {
     return `<div class="bar"><span style="width:${pct.toFixed(1)}%"></span><span></span></div>`;
   }
 
-  // Now playing: the target player only, a switch to the others, and Move to.
+  // Now playing: the target player only; its button opens the list of the others.
   // Position, bar and link are left empty here and filled each second by _tickNp,
   // so this HTML changes only when something real changes.
   _nowPlaying() {
-    const players = this._players();
     const p = this._targetPlayer();
     if (!p) return "";
-    const segs = players.length > 1
-      ? `<div class="segs">${players.map((o) => `<button class="seg ${o.entity === p.entity ? "on" : ""}" data-act="target" data-player="${esc(o.entity)}">${esc(this._playerName(o))}</button>`).join("")}</div>`
-      : "";
     const s = this._state(p.entity);
     const a = s?.attributes || {};
-    const name = esc(this._playerName(p));
-    const group = this._group(p);
-    const inSync = group.length ? `<div class="muted">In sync: ${group.map((g) => esc(this._playerName(g))).join(", ")}</div>` : "";
-    let panel;
+    let body;
     if (!s || ["off", "unavailable", "unknown"].includes(s.state)) {
-      panel = this._offHint(p);
+      body = this._offHint(p);
     } else if (s.state === "idle" || !a.media_content_id) {
-      panel = `<div class="panel row"><span class="strong">${name}</span><span class="muted">Nothing playing</span>${this._laterButton(null)}</div>`;
-      // A group outlives its video: it can still be ended here.
-      if (group.length) panel += `<div class="panel">${inSync}<div class="acts wrap">${this._syncButtons(p)}</div></div>`;
+      body = `<div class="row"><span class="muted">Nothing playing. Pick a video.</span>${this._laterButton(null)}</div>`;
     } else {
-      // One in the group plays it already.
-      const others = players.filter((o) => o.entity !== p.entity && !group.some((g) => g.entity === o.entity));
-      panel = `<div class="panel" data-np="${esc(p.entity)}">
-        <div class="row"><span class="strong">${name}</span><span class="state">${esc(s.state)}</span></div>
-        <div class="name">${esc(a.media_title || a.media_content_id)}</div>
+      body = `<div class="np-video"><img src="https://i.ytimg.com/vi/${encodeURIComponent(a.media_content_id)}/mqdefault.jpg" alt="">
+          <div class="np-meta"><div class="name">${esc(a.media_title || a.media_content_id)}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>
         <div class="bar"><span class="np-fill"></span><span></span></div>
-        <div class="muted mono np-time"></div>
-        ${inSync}
-        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}${this._syncButtons(p)}${this._laterButton(a.media_content_id)}
-          <a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>
-      </div>`;
+        <div class="acts wrap">${this._laterButton(a.media_content_id)}<a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>`;
     }
-    return `<div class="block"><div class="cap np">Now playing</div>${segs}${panel}</div>`;
+    return `<div class="panel" ${this._inUse(p) ? `data-np="${esc(p.entity)}"` : ""}>${this._devicePill(p)}${body}</div>`;
   }
 
   // The Now playing clock of one player: position and rate at a time. It runs
@@ -1482,13 +1635,49 @@ class YouTubeFeedCard extends HTMLElement {
       .sub, .muted { font-size: 12px; color: var(--yt-muted); }
       .warn { color: var(--warning-color, #f59e0b); }
       .cap { font-size: 12px; color: var(--yt-muted); letter-spacing: .04em; text-transform: uppercase; }
-      .cap.np { margin-top: 4px; }
       .block { display: flex; flex-direction: column; gap: 6px; }
       button.icon { width: 44px; height: 44px; border: 0; border-radius: 22px; background: var(--yt-surface); color: var(--primary-text-color); display: flex; align-items: center; justify-content: center; cursor: pointer; }
       button:disabled { opacity: .5; }
-      .segs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: var(--yt-surface); border-radius: 12px; }
-      .seg { flex: 1 1 auto; min-height: 40px; padding: 0 10px; border: 0; border-radius: 9px; background: transparent; color: var(--yt-muted); font-weight: 500; cursor: pointer; }
-      .seg.on { background: var(--primary-text-color); color: var(--card-background-color, #000); }
+      .dev-pill { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 46px; padding: 0 14px; border: 0; border-radius: 23px; background: var(--card-background-color, #1f1f1f); background: color-mix(in srgb, var(--yt-accent) 24%, var(--card-background-color, #1f1f1f)); /* the first: an older WebView */ color: var(--primary-text-color); font-size: 15px; font-weight: 600; text-align: left; cursor: pointer; }
+      .dev-pill span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dev-pill:hover { background: color-mix(in srgb, var(--yt-accent) 34%, var(--card-background-color, #1f1f1f)); }
+      .dev-pill svg, .dev-pick svg { flex: none; }
+      .devices { position: fixed; margin: 0; inset: auto; padding: 0 12px 12px; border: 0; border-radius: 18px; box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; background: var(--card-background-color, #1f1f1f); color: var(--primary-text-color); box-shadow: 0 16px 48px rgba(0,0,0,.45); scrollbar-width: thin; }
+      .devices::backdrop { background: transparent; }
+      .devices[open] { animation: dev-in .18s cubic-bezier(.16,1,.3,1); }
+      .devices.sheet { left: 0; right: 0; bottom: 0; width: 100%; max-width: none; max-height: 85vh; border-radius: 22px 22px 0 0; padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px)); }
+      .devices.sheet::backdrop { background: rgba(0,0,0,.55); }
+      .devices.sheet[open] { animation-name: sheet-in; animation-duration: .28s; }
+      @keyframes dev-in { from { opacity: 0; transform: translateY(-6px); } }
+      @keyframes sheet-in { from { transform: translateY(100%); } }
+      @media (prefers-reduced-motion: reduce) { .devices[open], .devices.sheet[open] { animation: none; } }
+      .dev-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; justify-content: space-between; padding: 8px 0 0 8px; background: inherit; }
+      .dev-head h2 { margin: 0; font-size: 17px; font-weight: 600; }
+      .dev-head button.icon { background: transparent; }
+      .dev-list h3 { margin: 0; padding: 14px 8px 4px; font-size: 13px; font-weight: 600; color: var(--yt-muted); }
+      .dev-list h3:first-child { padding-top: 4px; }
+      .dev { display: flex; align-items: center; gap: 6px; padding-right: 8px; border-radius: 14px; }
+      .dev.here { background: var(--yt-surface); background: color-mix(in srgb, var(--yt-accent) 16%, transparent); }
+      .dev-pick { flex: 1; min-width: 0; min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border: 0; border-radius: 14px; background: none; color: inherit; text-align: left; }
+      button.dev-pick, .dev-act, .dev-off { cursor: pointer; }
+      .dev-pick svg { color: var(--yt-muted); }
+      .here .dev-pick svg, .synced .dev-pick svg, .dev-pill svg:first-child { color: var(--yt-accent); }
+      .dev-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+      .dev-name, .dev-note { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .dev-name { font-size: 15px; font-weight: 500; }
+      .here .dev-name { font-weight: 600; }
+      .dev-note { font-size: 13px; color: var(--yt-muted); }
+      .dev-act { flex: none; display: inline-flex; align-items: center; gap: 4px; min-height: 40px; padding: 0 12px; border: 0; border-radius: 20px; background: var(--yt-surface); color: var(--primary-text-color); font-size: 13px; font-weight: 600; white-space: nowrap; }
+      .dev-act.on { background: var(--yt-accent); color: var(--text-primary-color, #fff); }
+      .dev-off { display: flex; align-items: center; gap: 6px; min-height: 44px; margin-top: 6px; padding: 0 8px; border: 0; background: none; color: var(--yt-muted); font-size: 13px; }
+      .dev-off[aria-expanded="true"] svg { transform: rotate(180deg); }
+      .gone { opacity: .6; }
+      .dev-list button:focus-visible, .dev-pill:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: -2px; }
+      @media (hover: hover) { button.dev-pick:hover { background: color-mix(in srgb, var(--primary-text-color) 7%, transparent); } }
+      .np-video { display: flex; align-items: center; gap: 12px; }
+      .np-video img { flex: none; width: 112px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 10px; background: #2b3a4a; }
+      .np-meta { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+      .np-time { font-variant-numeric: tabular-nums; }
       .hint { font-size: 13px; line-height: 1.4; color: var(--primary-text-color); background: var(--yt-surface); border-radius: 10px; padding: 10px 12px; }
       .settings-slot:empty { display: none; }
       .settings { display: flex; flex-direction: column; gap: 8px; }
@@ -1536,10 +1725,8 @@ class YouTubeFeedCard extends HTMLElement {
       .act { flex: 1 1 0; min-height: 44px; padding: 0 8px; display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 0; border-radius: 12px; background: var(--card-background-color, #1f1f1f); color: var(--primary-text-color); font-size: 13px; font-weight: 500; cursor: pointer; text-decoration: none; white-space: nowrap; }
       .act.primary { background: var(--yt-accent) !important; color: var(--text-primary-color, #fff); }
       .panel { background: var(--yt-surface); border: 1px solid var(--divider-color, #2a2a2a); border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 10px; }
-      .panel.row, .row { display: flex; justify-content: space-between; align-items: center; flex-direction: row; }
-      .strong { font-size: 13px; font-weight: 600; }
+      .row { display: flex; justify-content: space-between; align-items: center; flex-direction: row; }
       .state { font-size: 12px; color: var(--success-color, #86efac); }
-      .mono { font-family: ui-monospace, monospace; }
       .bar { display: flex; gap: 3px; height: 4px; }
       .bar span:first-child { background: var(--yt-accent); border-radius: 2px; }
       .np-fill { transition: width 1s linear; }

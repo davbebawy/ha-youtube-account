@@ -148,7 +148,12 @@ const two = (aState, qState) => ({
 click(r.querySelector('[data-filter="all"]'));
 card.hass = two("idle", "playing");
 assert.equal(card._targetPlayer().entity, Q, "playing player is not the target");
-click(r.querySelector(`.seg[data-player="${P}"]`));
+assert.match(r.querySelector(".dev-pill").textContent, /Den/);
+click(r.querySelector('[data-act="devices"]'));
+assert.equal(r.querySelector("dialog.devices").open, true, "list not open");
+assert.equal([...r.querySelectorAll("dialog button")].filter((e) => !e.title && !e.dataset.tip).length, 0, "list button without hover text");
+click(r.querySelector(`dialog [data-act="target"][data-player="${P}"]`));
+assert.equal(r.querySelector("dialog.devices").open, false, "a pick left the list open");
 assert.equal(card._targetPlayer().entity, P, "pick in Now playing ignored");
 card._pick("RDx");
 click(r.querySelector('[data-act="play"]'));
@@ -414,6 +419,7 @@ c4.hass = { ...bhass, entities: { ...bhass.entities, [P2]: { platform: "youtube_
   "sensor.youtube_account_last_watched": st("Vid", { video_id: "v1", playing: false, position: 5, duration: 10 }, "9") } };
 c4._render();
 c4._pick("v1");
+click(r4.querySelector('[data-act="devices"]'));
 assert.equal(dis("move"), true, "Move usable while a play runs");
 assert.equal(dis("resume"), true, "Resume usable while a play runs");
 assert.match(c4._offHint({ entity: P, open: {} }), /data-act="open"[^>]*data-busy="player"/, "Open is not marked to wait for a play");
@@ -515,7 +521,7 @@ c6.hass = {
 assert.deepEqual(c6._players().map((p) => p.entity), [K, P]);
 c6._choice = c6._target = K;
 assert.doesNotMatch(c6._nowPlaying(), /later-next/, "a panel offers to follow Watch Later");
-assert.match(c6._nowPlaying(), /data-act="move"/);
+assert.match(c6._deviceList(), /data-act="move"/);
 assert.doesNotMatch(c6._overlay({ kind: "video", id: "v2", url: "u" }), /data-act="next"/);
 calls.length = 0;
 c6._hass = { ...c6._hass, states: { ...c6._hass.states, [K]: st("idle", {}) } };
@@ -527,50 +533,107 @@ const D = "media_player.df21t_youtube", B = "media_player.bedside_portal_youtube
 const vid = { media_content_id: "v1", media_title: "Vid", media_position: 5, media_duration: 511 };
 const grouped = (members, bedside = "unavailable") => ({ ...h6,
   entities: { [P]: { platform: "youtube_on_tv" }, [K]: { platform: "youtube_account" }, [D]: { platform: "youtube_account" }, [B]: { platform: "youtube_account" } },
-  states: { ...h6.states, [P]: st("idle", {}), [B]: st(bedside, { friendly_name: "Bedside" }, bedside + members),
+  states: { ...h6.states, [P]: st("idle", { friendly_name: "YouTube on TV" }), [B]: st(bedside, { friendly_name: "Bedside" }, bedside + members),
     [K]: st("playing", { ...vid, friendly_name: "Kitchen", group_members: members }, String(members)),
     [D]: st(members?.includes(D) ? "playing" : "idle", { ...(members?.includes(D) ? { ...vid, group_members: members } : {}), friendly_name: "DF21T" }, String(members)) } });
-const acts6 = (act) => [...c6.shadowRoot.querySelectorAll(`.live-np [data-act="${act}"]`)].map((e) => e.textContent);
+const root6 = c6.shadowRoot;
+const dlg6 = root6.querySelector("dialog.devices");
+const rows6 = () => [...dlg6.querySelectorAll(".dev")].map((e) => [e.querySelector(".dev-name").textContent, e.querySelector(".dev-note")?.textContent, ...[...e.querySelectorAll(".dev-act")].map((b) => b.textContent)]);
+const act6 = (act, id) => click(dlg6.querySelector(`[data-act="${act}"][data-player="${id}"]`));
 c6._choice = c6._target = K;
 c6.hass = grouped(null);
-assert.deepEqual(acts6("join"), ["Join DF21T"], "not exactly the panels that are on");
-assert.deepEqual(acts6("unjoin"), []);
+assert.equal(root6.querySelector(".dev-pill span").textContent, "Kitchen");
+click(root6.querySelector('[data-act="devices"]'));
+// What plays, then what is ready; the offline one is folded, and a TV cannot sync.
+assert.deepEqual(rows6(), [["Kitchen", "Vid"], ["DF21T", "Nothing playing", "Move here", "Sync"], ["TV", "Nothing playing", "Move here"]]);
+assert.match(dlg6.querySelector(".dev-off").textContent, /1 offline/);
+click(dlg6.querySelector(".dev-off"));
+assert.deepEqual(rows6().at(-1), ["Bedside", undefined], "an offline screen can be used");
+click(dlg6.querySelector(".dev-off"));
+// A join holds only its own button, and the list stays open on this player.
 calls.length = 0;
-click(c6.shadowRoot.querySelector('[data-act="join"]'));
-assert.equal(c6.shadowRoot.querySelector('[data-act="move"]').disabled, true, "Move usable while a join runs");
-await settle();
+let joined;
+c6.hass = { ...grouped(null, "idle"), callService: (...a) => { calls.push(a); return new Promise((res) => { joined = res; }); } };
+act6("join", D);
 assert.deepEqual(calls, [["media_player", "join", { entity_id: K, group_members: [D] }]]);
-// In a group: its follower can leave, another panel joins the leader, also from the follower's view.
+assert.deepEqual(rows6().find((x) => x[0] === "DF21T"), ["DF21T", "Joining, this can take 45 s", "Move here", "Joining"]);
+assert.equal(dlg6.querySelector(`[data-act="join"][data-player="${B}"]`).disabled, false, "one join holds the others");
+assert.equal(dlg6.open, true);
+assert.equal(dlg6.querySelector('[data-act="move"]').disabled, true, "a move can end the group a join waits for");
+joined();
+await settle();
+assert.equal(c6._joining.size, 0, "join never freed");
+assert.equal(dlg6.querySelector('[data-act="move"]').disabled, false, "Move held after the join");
+// The other way round: no join while a move runs.
+{
+  let end;
+  const move = c6._hold("player", () => new Promise((res) => { end = res; }));
+  assert.equal(dlg6.querySelector('[data-act="join"]').disabled, true, "Sync usable while a move runs");
+  end();
+  await move;
+}
+// A redraw keeps the focus, on the offline line too.
+c6.hass = grouped(null);
+dlg6.querySelector(".dev-off").focus();
+click(dlg6.querySelector(".dev-off"));
+assert.equal(root6.activeElement?.dataset.act, "devices-off", "focus lost by a redraw");
+click(dlg6.querySelector(".dev-off"));
+// A tap on the list's own edge keeps it open; one beside it closes it.
+dlg6.getBoundingClientRect = () => ({ left: 100, right: 500, top: 100, bottom: 600 });
+const tapAt = (x) => dlg6.dispatchEvent(new w.MouseEvent("click", { bubbles: true, clientX: x, clientY: 300 }));
+tapAt(104);
+assert.equal(dlg6.open, true, "a tap on the edge closed the list");
+tapAt(50);
+assert.equal(dlg6.open, false, "a tap beside the list left it open");
+click(root6.querySelector('[data-act="devices"]'));
+// Escape stays in the list: the pop-up around the card must not close too.
+let leaked = 0;
+document.addEventListener("keydown", () => { leaked += 1; }, { once: true });
+dlg6.querySelector(".dev-pick").dispatchEvent(new w.KeyboardEvent("keydown", { key: "Escape", bubbles: true, composed: true }));
+assert.equal(leaked, 0, "Escape left the list");
+assert.match(dlg6.querySelector(".toast").textContent, /DF21T plays in sync/, "no answer shown in the list");
+// In a group: the leader is asked and the follower can leave, also seen from the follower.
 c6.hass = grouped([K, D], "idle");
 for (const seen of [K, D]) {
   c6._choice = c6._target = seen;
   c6._renderLive();
-  assert.deepEqual(acts6("join"), ["Join Bedside"]);
-  assert.deepEqual(acts6("unjoin"), ["Unjoin DF21T"]);
-  assert.match(c6.shadowRoot.querySelector(".live-np").textContent, /In sync: Kitchen, DF21T/);
-  assert.equal(acts6("move").length, 2, "Move to a screen of the same group");
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Kitchen + DF21T");
+  assert.deepEqual(rows6(), [["Kitchen", "Vid"], ["DF21T", "In sync with Kitchen", "Synced"], ["Bedside", "Nothing playing", "Move here", "Sync"], ["TV", "Nothing playing", "Move here"]]);
   calls.length = 0;
-  click(c6.shadowRoot.querySelector('[data-act="join"]'));
+  act6("join", B);
   await settle();
-  click(c6.shadowRoot.querySelector('[data-act="unjoin"]'));
+  act6("unjoin", D);
   await settle();
   assert.deepEqual(calls, [["media_player", "join", { entity_id: K, group_members: [B] }], ["media_player", "unjoin", { entity_id: D }]]);
 }
-// The view stays on the player joined to, though the other starts later.
+// A member the card leaves out still has its row.
+c6._config.exclude = [D];
+c6._renderLive();
+assert.ok(rows6().some((x) => x.includes("Synced")), "a left out member cannot be taken out of sync");
+c6._config.exclude = [];
+// A move closes the list.
 c6._choice = c6._target = null;
 c6.hass = grouped(null);
-click(c6.shadowRoot.querySelector('[data-act="join"]'));
+calls.length = 0;
+act6("move", D);
 await settle();
-assert.equal(c6._choice, K, "a join moved the view");
+assert.deepEqual(calls, [["youtube_account", "move", { entity_id: K, target: D }]]);
+assert.equal(dlg6.open, false, "a move left the list open");
 // A group with no video open can still be ended.
 const idle6 = grouped([K, D]);
 c6.hass = { ...idle6, states: { ...idle6.states, [K]: st("idle", { friendly_name: "Kitchen", group_members: [K, D] }, "idle") } };
-assert.deepEqual(acts6("unjoin"), ["Unjoin DF21T"]);
+c6._choice = c6._target = K;
+c6._renderLive();
+click(root6.querySelector('[data-act="devices"]'));
+assert.ok(rows6().some((x) => x.includes("Synced")), "no way to end an idle group");
 // A TV that plays has nobody to join it.
 c6._choice = c6._target = P;
 const tv6 = grouped(null, "idle");
 c6.hass = { ...tv6, states: { ...tv6.states, [P]: st("playing", vid, "tv") } };
-assert.deepEqual(acts6("join"), [], "a TV offers Join");
+assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
+// Leaving the page closes the list: it lies above everything.
+window.dispatchEvent(new w.Event("location-changed"));
+assert.equal(dlg6.open, false, "the list stayed over the next page");
 c6.remove();
 console.log("card smoke: ok");
 process.exit(0);
