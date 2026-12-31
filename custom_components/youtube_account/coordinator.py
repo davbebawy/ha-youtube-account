@@ -41,8 +41,10 @@ from .const import (
     FEED_LIMIT,
     FEED_MAX,
     LOGGER,
-    TV_PLATFORM,
+    PLAYER_PLATFORMS,
+    PLAYLIST_LIMIT,
     WATCH_LATER_SETTLE,
+    WATCHED_PERCENT,
 )
 from .follow import WatchLaterFollow
 from .youtube import FeedItem, WatchLaterItem
@@ -352,7 +354,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             entry = registry.async_get(data["entity_id"])
             return (
                 entry is not None
-                and entry.platform == TV_PLATFORM
+                and entry.platform in PLAYER_PLATFORMS
                 and entry.domain == "media_player"
             )
 
@@ -414,7 +416,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         if item is not None and item.duration is None:
             return None
         if (tv := self._open_on_tv(video_id)) is not None:
-            return self._tv_place(tv.attributes, "media_position", "media_duration", tv)
+            return self.place_of(tv)
         left = self._played.get(video_id)
         since = data.updated_at
         if left is not None:
@@ -431,7 +433,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         states = [
             self.hass.states.get(entity.entity_id)
             for entity in er.async_get(self.hass).entities.values()
-            if entity.platform == TV_PLATFORM and entity.domain == domain
+            if entity.platform in PLAYER_PLATFORMS and entity.domain == domain
         ]
         return [
             s for s in states if s is not None and s.attributes.get(key) == video_id
@@ -468,11 +470,32 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             return None
         at = attributes.get("media_position_updated_at")
         if playing and playing.state == "playing" and isinstance(at, datetime):
-            position += max((dt_util.utcnow() - at).total_seconds(), 0)
+            speed = float(attributes.get("speed") or 1)
+            position += max((dt_util.utcnow() - at).total_seconds(), 0) * speed
         duration = attributes.get(duration_key)
         if duration and position * 100 > duration * youtube.FINISHED_PERCENT:
             return 0
         return round(position)
+
+    @classmethod
+    def place_of(cls, player: State) -> int | None:
+        """Return the second a player is at now, None when unknown."""
+        return cls._tv_place(
+            player.attributes, "media_position", "media_duration", player
+        )
+
+    def all_in_watch_later(self, video_ids: list[str]) -> bool:
+        """Return whether every one of these is in Watch Later as last read."""
+        return all(self._in_watch_later(video_id) for video_id in video_ids)
+
+    def watch_later_after(self, video_id: str) -> list[str]:
+        """Return the unwatched Watch Later videos after this one."""
+        items = list((self.data.watch_later if self.data else None) or ())
+        at = next((n for n, i in enumerate(items) if i.id == video_id), None)
+        if at is None:
+            return []
+        left = [i.id for i in items[at + 1 :] if i.percent < WATCHED_PERCENT]
+        return left[: PLAYLIST_LIMIT - 1]
 
     def _in_watch_later(self, video_id: str) -> bool:
         later = self.data.watch_later if self.data else None

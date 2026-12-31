@@ -35,6 +35,7 @@ def players(hass: HomeAssistant) -> None:
     registry.async_get_or_create(
         "media_player", "youtube_on_tv", "screen1", suggested_object_id="youtube_on_tv"
     )
+    hass.states.async_set(TV, "idle")
     registry.async_get_or_create(
         "media_player", "cast", "speaker1", suggested_object_id="kitchen_speaker"
     )
@@ -142,11 +143,11 @@ async def test_play_rejects(
     players: None,
     play_media: list[ServiceCall],
 ) -> None:
-    with pytest.raises(ServiceValidationError, match="not a YouTube on TV"):
+    with pytest.raises(ServiceValidationError, match="not a YouTube player"):
         await hass.services.async_call(
             DOMAIN, "play", {"entity_id": OTHER, "media": A}, blocking=True
         )
-    with pytest.raises(ServiceValidationError, match="not a YouTube on TV"):
+    with pytest.raises(ServiceValidationError, match="not a YouTube player"):
         await hass.services.async_call(
             DOMAIN,
             "play",

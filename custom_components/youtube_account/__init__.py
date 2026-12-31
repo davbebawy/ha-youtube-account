@@ -1,7 +1,7 @@
 """The YouTube Account integration: home feed, Watch Later and the feed card.
 
-It plays nothing itself. Playback goes through Home Assistant, as
-media_player.play_media on a YouTube on TV player.
+Playback goes through Home Assistant, as media_player.play_media on a YouTube
+on TV player or on a wall panel, whose player this integration makes (panel.py).
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from homeassistant.loader import async_get_integration
 from .const import DOMAIN
 from .coordinator import YouTubeAccountCoordinator, cache_store
 from .follow import follow_store
+from .panel import async_setup_panels
 from .services import async_setup_services
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -25,6 +26,7 @@ CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS: list[Platform] = [
     Platform.BINARY_SENSOR,
     Platform.BUTTON,
+    Platform.MEDIA_PLAYER,
     Platform.SENSOR,
 ]
 
@@ -39,6 +41,7 @@ type YouTubeAccountConfigEntry = ConfigEntry[YouTubeAccountCoordinator]
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the actions and the feed card."""
     async_setup_services(hass)
+    async_setup_panels(hass)
     await _async_register_card(hass)
     return True
 

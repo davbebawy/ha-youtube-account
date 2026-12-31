@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -39,6 +40,31 @@ STORE_VERSION = 1
 def follow_store(hass: HomeAssistant, entry_id: str) -> Store[dict[str, Any]]:
     """Return the store that keeps which TV follows Watch Later."""
     return Store(hass, STORE_VERSION, f"{DOMAIN}.follow.{entry_id}", private=True)
+
+
+def last_watched(hass: HomeAssistant, entity_id: str) -> Mapping[str, Any]:
+    """Return a TV's own record of what it plays, from its last watched sensor."""
+    registry = er.async_get(hass)
+    tv = registry.async_get(entity_id)
+    if tv is None or tv.config_entry_id is None:
+        return {}
+    for entity in er.async_entries_for_config_entry(registry, tv.config_entry_id):
+        state = hass.states.get(entity.entity_id)
+        if (
+            entity.domain == "sensor"
+            and state is not None
+            and isinstance(state.attributes.get("queue"), list)
+        ):
+            return state.attributes
+    return {}
+
+
+def queued_on(hass: HomeAssistant, entity_id: str) -> list[str]:
+    """Return what still waits in a TV's queue."""
+    record = last_watched(hass, entity_id)
+    queue = record.get("queue") or []
+    left = record.get("queue_left") or 0
+    return list(queue[len(queue) - left :])
 
 
 class WatchLaterFollow:
@@ -161,22 +187,6 @@ class WatchLaterFollow:
 
             self._idle = async_call_later(self.hass, FOLLOW_IDLE, due)
 
-    def _queued(self) -> set[str]:
-        """Return what still waits in the TV's queue, from its last watched sensor."""
-        registry = er.async_get(self.hass)
-        tv = registry.async_get(self.tv) if self.tv else None
-        if tv is None or tv.config_entry_id is None:
-            return set()
-        for entity in er.async_entries_for_config_entry(registry, tv.config_entry_id):
-            state = self.hass.states.get(entity.entity_id)
-            if entity.domain != "sensor" or state is None:
-                continue
-            queue = state.attributes.get("queue")
-            if isinstance(queue, list):
-                left = state.attributes.get("queue_left") or 0
-                return set(queue[len(queue) - left :])
-        return set()
-
     def _new(self) -> list[str]:
         return [
             item.id
@@ -204,7 +214,7 @@ class WatchLaterFollow:
                 LOGGER.debug("Watch Later grew by %s at once; not queued", len(new))
                 self._changed()
                 return
-            skip = {playing, *self._queued()}
+            skip = {playing, *queued_on(self.hass, tv)}
             videos = [video_id for video_id in new if video_id not in skip]
             try:
                 if videos:

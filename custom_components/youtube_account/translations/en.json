@@ -59,7 +59,7 @@
       "message": "No YouTube account is set up. Add one: Add integration > YouTube Account."
     },
     "not_a_tv": {
-      "message": "{entity_id} is not a YouTube on TV media player."
+      "message": "{entity_id} is not a YouTube player this action works on."
     },
     "mark_watched_failed": {
       "message": "Failed to mark {video_id} watched: {error}"
@@ -69,6 +69,18 @@
     },
     "watch_later_failed": {
       "message": "Failed to change Watch Later: {error}"
+    },
+    "nothing_to_move": {
+      "message": "No other player has a YouTube video open."
+    },
+    "panel_offline": {
+      "message": "{name} is not connected."
+    },
+    "panel_no_next": {
+      "message": "A panel cannot play a video next. Add it to the queue instead."
+    },
+    "player_offline": {
+      "message": "{entity_id} is not connected."
     }
   },
   "device": {
@@ -200,6 +212,20 @@
         "min_percent": {
           "name": "Watched at least",
           "description": "Removes every video in the last read Watch Later list watched this far or more."
+        }
+      }
+    },
+    "move": {
+      "name": "Move to a player",
+      "description": "Plays the video another player has open here, at the same place and with its list, then pauses the other one.",
+      "fields": {
+        "entity_id": {
+          "name": "From",
+          "description": "The player to take it from. Empty: the one that plays, else the last one paused."
+        },
+        "target": {
+          "name": "To",
+          "description": "The YouTube on TV or panel player to go on with."
         }
       }
     }

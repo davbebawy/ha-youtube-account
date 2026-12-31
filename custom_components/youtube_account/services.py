@@ -29,10 +29,13 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 
 from . import youtube
-from .const import DOMAIN, MIX_LIMIT, PLAYLIST_LIMIT, TV_PLATFORM
+from .const import DOMAIN, MIX_LIMIT, PLAYER_PLATFORMS, PLAYLIST_LIMIT, TV_PLATFORM
 from .coordinator import YouTubeAccountCoordinator, async_expand_list, async_get_account
+from .move import async_move, check_reachable
+from .panel import async_get_panel
 
 SERVICE_PLAY = "play"
+SERVICE_MOVE = "move"
 SERVICE_REFRESH_FEED = "refresh_feed"
 SERVICE_LOAD_MORE = "load_more"
 SERVICE_MARK_WATCHED = "mark_watched"
@@ -43,6 +46,7 @@ SERVICE_FOLLOW_WATCH_LATER = "follow_watch_later"
 ATTR_AFTER = "after"
 ATTR_FOLLOW = "follow"
 ATTR_MEDIA = "media"
+ATTR_TARGET = "target"
 ATTR_VIDEO = "video"
 ATTR_MAX_AGE = "max_age"
 ATTR_VIDEOS = "videos"
@@ -58,6 +62,12 @@ PLAY_SCHEMA = vol.Schema(
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_MEDIA): cv.string,
         vol.Optional(ATTR_MEDIA_ENQUEUE): vol.Coerce(MediaPlayerEnqueue),
+    }
+)
+MOVE_TO_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_ENTITY_ID): cv.entity_id,
+        vol.Required(ATTR_TARGET): cv.entity_id,
     }
 )
 FOLLOW_SCHEMA = vol.Schema(
@@ -85,14 +95,21 @@ REMOVE_FROM_WATCH_LATER_SCHEMA = vol.All(
 
 
 @callback
-def async_setup_services(hass: HomeAssistant) -> None:
+def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
     """Register the integration's actions."""
 
     async def play(call: ServiceCall) -> None:
         entity_id = call.data[ATTR_ENTITY_ID]
-        _check_tv(hass, entity_id)
+        _check_player(hass, entity_id)
+        enqueue = call.data.get(ATTR_MEDIA_ENQUEUE)
+        panel = async_get_panel(hass, entity_id)
+        check_reachable(hass, entity_id)
         data = await async_play_data(
-            hass, call.data[ATTR_MEDIA], call.data.get(ATTR_MEDIA_ENQUEUE)
+            hass,
+            call.data[ATTR_MEDIA],
+            enqueue,
+            # A panel opens a list itself, but its queue takes videos only.
+            expand=panel is None or enqueue == MediaPlayerEnqueue.ADD,
         )
         await hass.services.async_call(
             MEDIA_PLAYER_DOMAIN,
@@ -102,9 +119,17 @@ def async_setup_services(hass: HomeAssistant) -> None:
             context=call.context,
         )
 
+    async def move(call: ServiceCall) -> None:
+        for entity_id in (call.data.get(ATTR_ENTITY_ID), call.data[ATTR_TARGET]):
+            if entity_id is not None:
+                _check_player(hass, entity_id)
+        await async_move(
+            hass, call.data.get(ATTR_ENTITY_ID), call.data[ATTR_TARGET], call.context
+        )
+
     async def follow_watch_later(call: ServiceCall) -> None:
         entity_id = call.data[ATTR_ENTITY_ID]
-        _check_tv(hass, entity_id)
+        _check_player(hass, entity_id, (TV_PLATFORM,))
         follow = _account(hass).follow
         if call.data[ATTR_FOLLOW]:
             follow.async_follow(entity_id)
@@ -147,6 +172,7 @@ def async_setup_services(hass: HomeAssistant) -> None:
         return {"removed": removed}
 
     hass.services.async_register(DOMAIN, SERVICE_PLAY, play, PLAY_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_MOVE, move, MOVE_TO_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_REFRESH_FEED, refresh_feed, REFRESH_SCHEMA
     )
@@ -173,7 +199,11 @@ def async_setup_services(hass: HomeAssistant) -> None:
 
 
 async def async_play_data(
-    hass: HomeAssistant, media: str, enqueue: MediaPlayerEnqueue | None
+    hass: HomeAssistant,
+    media: str,
+    enqueue: MediaPlayerEnqueue | None,
+    *,
+    expand: bool = True,
 ) -> dict[str, Any]:
     """Return the play_media data for a video, Mix or playlist id or link.
 
@@ -186,6 +216,7 @@ async def async_play_data(
     A list is sent as its first videos (25 of a Mix, 50 of a playlist), read
     signed in when the account is set up, so a Mix is the account's own and
     Watch Later opens. A Mix also carries its id, so the TV keeps it going.
+    With expand off the list goes as its id: a panel opens the list itself.
     """
     data: dict[str, Any] = {}
     if enqueue is not None:
@@ -206,6 +237,10 @@ async def async_play_data(
         start_from(ids[0])
         return data
     if (list_id := youtube.parse_list_id(media)) is not None:
+        if not expand:
+            data[ATTR_MEDIA_CONTENT_TYPE] = MediaType.PLAYLIST
+            data[ATTR_MEDIA_CONTENT_ID] = list_id
+            return data
         mix = list_id.startswith("RD")
         limit = MIX_LIMIT if mix else PLAYLIST_LIMIT
         if account is not None:
@@ -237,12 +272,16 @@ def _video_id(media: str) -> str:
     return video_id
 
 
-def _check_tv(hass: HomeAssistant, entity_id: str) -> None:
-    """Reject anything but a YouTube on TV media player."""
+def _check_player(
+    hass: HomeAssistant,
+    entity_id: str,
+    platforms: tuple[str, ...] = PLAYER_PLATFORMS,
+) -> None:
+    """Reject anything but a YouTube media player of these platforms."""
     entity = er.async_get(hass).async_get(entity_id)
     if (
         entity is None
-        or entity.platform != TV_PLATFORM
+        or entity.platform not in platforms
         or entity.domain != MEDIA_PLAYER_DOMAIN
     ):
         raise ServiceValidationError(

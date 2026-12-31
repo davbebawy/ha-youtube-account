@@ -501,5 +501,27 @@ await settle();
 c5._showToast("Saved to Watch Later");
 assert.equal(r5.querySelector(".toast").textContent, "no luck");
 c5.remove();
+// A wall panel is a player like a TV, but has nothing to follow.
+const K = "media_player.kitchen_portal_youtube";
+const c6 = document.createElement("youtube-feed-card");
+c6.setConfig({});
+document.body.appendChild(c6);
+const h6 = hass(10, "1");
+c6.hass = {
+  ...h6,
+  entities: { ...h6.entities, [K]: { platform: "youtube_account" } },
+  states: { ...h6.states, [P]: st("off", {}), [K]: st("playing", { media_content_id: "v1", media_title: "Vid", media_position: 5, media_duration: 511, speed: 2, friendly_name: "Kitchen" }) },
+};
+assert.deepEqual(c6._players().map((p) => p.entity), [K, P]);
+c6._choice = c6._target = K;
+assert.doesNotMatch(c6._nowPlaying(), /later-next/, "a panel offers to follow Watch Later");
+assert.match(c6._nowPlaying(), /data-act="move"/);
+assert.doesNotMatch(c6._overlay({ kind: "video", id: "v2", url: "u" }), /data-act="next"/);
+calls.length = 0;
+c6._hass = { ...c6._hass, states: { ...c6._hass.states, [K]: st("idle", {}) } };
+c6._laterNext();
+await settle();
+assert.deepEqual(calls, [["youtube_account", "play", { entity_id: K, media: "b", enqueue: "play" }]]);
+c6.remove();
 console.log("card smoke: ok");
 process.exit(0);

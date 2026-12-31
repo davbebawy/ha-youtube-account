@@ -46,6 +46,9 @@
     },
     "remove_from_watch_later": {
       "service": "mdi:playlist-remove"
+    },
+    "move": {
+      "service": "mdi:cast-connected"
     }
   }
 }

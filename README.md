@@ -2,7 +2,7 @@
 
 A Home Assistant integration for a signed-in YouTube account: the home feed, Watch Later, mark watched, and a dashboard card to browse them and play on a TV.
 
-It plays nothing by itself. Playback goes through [YouTube on TV](https://github.com/jorgediez/ha-youtube-on-tv), which controls the YouTube app on a TV over the Lounge protocol. This integration only calls `media_player.play_media` on a YouTube on TV player, so the two have separate release cycles: when YouTube reshapes a page, only this one needs an update.
+Playback on a TV goes through [YouTube on TV](https://github.com/jorgediez/ha-youtube-on-tv), which controls the YouTube app on a TV over the Lounge protocol. This integration only calls `media_player.play_media` on a YouTube on TV player, so the two have separate release cycles: when YouTube reshapes a page, only this one needs an update.
 
 ## Features
 
@@ -40,6 +40,7 @@ The feed and Watch Later are read when asked (the button, `youtube_account.refre
 | Action | Effect |
 |---|---|
 | `youtube_account.play` | Plays `media` (a video, Mix or playlist id or link: `RD...`, `PL...`, `WL`, `LL`, `youtube.com/playlist?list=...`) on `entity_id`, a YouTube on TV player, with `enqueue` `play` (default), `next`, `add` or `replace`. A Mix sends its first 25 videos and a playlist its first 50, read signed in so a Mix is your own and Watch Later opens. A link to a video inside a list (`watch?v=...&list=...`) plays the video |
+| `youtube_account.move` | Moves what plays on `entity_id` (empty: the player that plays) to `target`, see Wall panels |
 | `youtube_account.follow_watch_later` | While on (`follow`, default true), videos newly saved to Watch Later join the end of the queue of `entity_id`, a YouTube on TV player. `following` on the Watch Later sensor names the TV |
 | `youtube_account.refresh_feed` | Reads the feed again from its first page; with `max_age` only if the last read is older (seconds; raised to the minimum time between reads) |
 | `youtube_account.load_more` | Adds the feed's next page (about 30 items) to the end of the feed sensor, up to 300 items. Does nothing at the end of the feed |
@@ -56,7 +57,16 @@ The feed and Watch Later are read when asked (the button, `youtube_account.refre
 | A Mix | `playlist` | its first 25 video ids, comma separated | `list_id`: the Mix id, so the TV keeps the Mix going |
 | A playlist | `playlist` | its first 50 video ids, comma separated | |
 
-Played now (not `next` or `add`), a known video, or the first one of a list, carries `extra.position`: 0 when unwatched or watched past 95%, else its exact resume second (the tile's `watchEndpoint.startTimeSeconds`; the red bar's percent when that is missing), or where a TV has it now or stopped it since the last read. No position is sent for a Mix, a live stream, or a video whose place is not known: a list then starts at 0, a single video where the TV decides. `media` also takes a comma list of video ids. `enqueue` is passed as given. Resume and moving a video between TVs are YouTube on TV actions (`youtube_on_tv.resume`, `youtube_on_tv.transfer`), as is the last watched sensor.
+Played now (not `next` or `add`), a known video, or the first one of a list, carries `extra.position`: 0 when unwatched or watched past 95%, else its exact resume second (the tile's `watchEndpoint.startTimeSeconds`; the red bar's percent when that is missing), or where a TV has it now or stopped it since the last read. No position is sent for a Mix, a live stream, or a video whose place is not known: a list then starts at 0, a single video where the TV decides. `media` also takes a comma list of video ids. `enqueue` is passed as given. Resume and moving a video between TVs are YouTube on TV actions (`youtube_on_tv.resume`, `youtube_on_tv.transfer`; to or from a panel: `youtube_account.move`), as is the last watched sensor.
+
+## Wall panels
+
+A Kiosk Satellite panel with the `panel-youtube` plugin (0.5.0 or later) becomes a media player by itself: `media_player.<panel name>_youtube`. No setup, no helper, no sensor. The plugin opens one websocket subscription (`youtube_account/panel/connect`); commands go down it, and the panel sends its state (`youtube_account/panel/state`) only when the video, play state, list, speed or place changes by itself. Offline, the player is unavailable.
+
+- A panel opens a list by its id, so Watch Later there is the live list, not a copy. A list of other videos goes as one of YouTube's temporary lists (`watch_videos`).
+- `WL` as media goes on with Watch Later at its first unwatched video. `enqueue: add` adds to the panel's own queue; `next` is refused.
+- `youtube_account.move` moves the open video, its place and its list between any two players (panel or TV) and pauses the first. Without `entity_id` it takes the one that plays, else the last one paused. The panel's **Bring YouTube here** action calls the same.
+- `follow_watch_later` is for TVs only.
 
 ## Media source
 
@@ -83,7 +93,7 @@ Under Now playing, **Queue** lists what plays now and next on that player, read 
 
 Every action goes to the player in **Now playing**: the one playing (the latest to start), else the one last picked there. With more than one player, Now playing has a switch between them and **Move to** for each other player. Its clock runs on its own and moves only when a report differs by 1.5 s or more; the rate is the player's speed, measured from two reports when the TV plays faster than it tells the remote protocol (TizenTube at 2x reports speed 1). With a mouse, a video's actions show on hover, each icon with its name. The gear (admins only) edits the minimum time between feed reads in the card: it saves the account's Configure option; **All settings** opens the integration page.
 
-Play, Next and Queue call `youtube_account.play`; Watched, Save and Remove call the account actions; Remove in Queue calls `todo.remove_item`; Resume and Move to call `youtube_on_tv.resume` and `youtube_on_tv.transfer`.
+Play, Next and Queue call `youtube_account.play`; Watched, Save and Remove call the account actions; Remove in Queue calls `todo.remove_item`; Resume calls `youtube_on_tv.resume` (on a panel: `youtube_account.play`), Move to calls `youtube_account.move`.
 
 ## Where the parsing comes from
 

@@ -226,10 +226,15 @@ class YouTubeFeedCard extends HTMLElement {
     const options = this._config.player_options || {};
     const exclude = this._config.exclude || [];
     return Object.keys(entities)
-      .filter((id) => id.startsWith("media_player.") && entities[id].platform === "youtube_on_tv")
+      .filter((id) => id.startsWith("media_player.") && ["youtube_on_tv", "youtube_account"].includes(entities[id].platform))
       .filter((id) => !entities[id].hidden && !exclude.includes(id) && this._state(id))
       .sort()
       .map((entity) => ({ ...options[entity], entity }));
+  }
+
+  // A wall panel: Watch Later is its own list there, so it has nothing to follow.
+  _isPanel(player) {
+    return this._hass?.entities?.[player?.entity]?.platform === "youtube_account";
   }
 
   // The last watched sensor belongs to YouTube on TV (resume is a TV action).
@@ -715,6 +720,7 @@ class YouTubeFeedCard extends HTMLElement {
         this._choice = this._target = el.dataset.player;
         this._save("target", this._target);
         this._renderLive();
+        this._syncOverlay(); // open icons depend on the player
         break;
       case "settings": {
         const mins = this._minRefresh(this._state(this._config.feed || DEFAULT_FEED));
@@ -799,12 +805,13 @@ class YouTubeFeedCard extends HTMLElement {
         this._leaveHome(id, () => this._call("youtube_account", "add_to_watch_later", { video: id }, "Saved to Watch Later", null));
         break;
       case "resume":
-        this._call("youtube_on_tv", "resume", { entity_id: player.entity }, `Resuming on ${this._playerName(player)}`);
+        if (this._isPanel(player)) this._playMedia(this._state(this._sessionId())?.attributes?.video_id, "play", "Resuming");
+        else this._call("youtube_on_tv", "resume", { entity_id: player.entity }, `Resuming on ${this._playerName(player)}`);
         break;
       case "move":
         this._call(
-          "youtube_on_tv",
-          "transfer",
+          "youtube_account",
+          "move",
           { entity_id: el.dataset.from, target: player.entity },
           `Moved to ${this._playerName(player)}`,
         );
@@ -884,7 +891,7 @@ class YouTubeFeedCard extends HTMLElement {
     if (playing && this._following() === this._targetPlayer()?.entity) {
       return `<button class="act primary" data-act="later-next" aria-pressed="true" data-tip="On: videos you save to Watch Later join the end of the queue. Tap to stop." ${this._busyAttr("player")}>Watch Later: on</button>`;
     }
-    if (!n && !playing) return "";
+    if ((!n && !playing) || (playing && this._isPanel(this._targetPlayer()))) return "";
     return `<button class="act ${playing ? "" : "primary fit"}" data-act="later-next" data-tip="${playing ? "Queue your unfinished Watch Later videos after this one, and new ones as you save them" : "Play your unfinished Watch Later videos"}" ${this._busyAttr("player")}>${playing ? "Watch Later next" : "Play Watch Later"}${n ? ` (${n})` : ""}</button>`;
   }
 
@@ -911,11 +918,12 @@ class YouTubeFeedCard extends HTMLElement {
     this._send(target, !playing, async () => {
       // Picked now, not at the tap: YouTube may have taken a while to open.
       const ids = this._unfinished(playing);
-      if (!(await follow(true))) return false;
+      const panel = this._isPanel(target);
+      if (!panel && !(await follow(true))) return false;
       if (!ids.length) return this._showToast("On: videos you save to Watch Later join the queue");
       if (await play(ids, `${ids.length} ${ids.length === 1 ? "video" : "videos"}`)) return true;
       const why = this._toast;
-      await follow(false);
+      if (!panel) await follow(false);
       this._showToast(why, true);
       return false;
     });
@@ -1266,11 +1274,13 @@ class YouTubeFeedCard extends HTMLElement {
     const btn = (act, icon, label, primary = false, id = i.id) =>
       `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${act === "play" || ACCOUNT_ACTS.has(act) ? "" : this._busyAttr("player")}>${icon}</button>`;
     const here = `<a class="ov-btn" href="${esc(this._hereUrl(i.url))}" target="_blank" rel="noopener" aria-label="Play on this device" data-tip="Play on this device">${ICON.here}</a>`;
+    // A panel's queue takes videos at its end only.
+    const panel = this._isPanel(this._targetPlayer());
     let buttons;
     if (i.kind === "video") {
       buttons = [
         btn("play", ICON.play, "Play now", true),
-        btn("next", ICON.next, "Play next"),
+        panel ? "" : btn("next", ICON.next, "Play next"),
         btn("add", ICON.add, "Add to queue"),
         here,
         i.later || this._inWatchLater(i.id)
@@ -1283,7 +1293,7 @@ class YouTubeFeedCard extends HTMLElement {
       buttons = [
         btn("play", ICON.play, mix ? "Play mix now" : "Play all now", true),
         btn("add", ICON.add, mix ? "Add its first 25 videos to the queue" : "Add up to 50 videos to the queue"),
-        i.video_id ? btn("first", ICON.next, "Play next: first video only") : "",
+        i.video_id && !panel ? btn("first", ICON.next, "Play next: first video only") : "",
         here,
       ];
     }

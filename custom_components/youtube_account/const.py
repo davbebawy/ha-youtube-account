@@ -9,6 +9,14 @@ LOGGER = logging.getLogger(__package__)
 # The integration that plays on the TV. This integration never imports it: it
 # only calls media_player.play_media on that integration's players.
 TV_PLATFORM: Final = "youtube_on_tv"
+# Players this integration treats alike: TVs, and its own wall panels.
+PLAYER_PLATFORMS: Final = (TV_PLATFORM, DOMAIN)
+
+# youtube.com serves a script's own agent a consent page.
+USER_AGENT: Final = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
+)
 
 # The account's cookies.txt, as YouTube last left it.
 CONF_COOKIES: Final = "cookies"

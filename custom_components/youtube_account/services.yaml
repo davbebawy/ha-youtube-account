@@ -4,8 +4,11 @@ play:
       required: true
       selector:
         entity:
-          integration: youtube_on_tv
-          domain: media_player
+          filter:
+            - integration: youtube_on_tv
+              domain: media_player
+            - integration: youtube_account
+              domain: media_player
     media:
       required: true
       example: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
@@ -20,6 +23,19 @@ play:
             - add
             - replace
           translation_key: enqueue
+move:
+  fields:
+    entity_id:
+      selector: &player
+        entity:
+          filter:
+            - integration: youtube_on_tv
+              domain: media_player
+            - integration: youtube_account
+              domain: media_player
+    target:
+      required: true
+      selector: *player
 follow_watch_later:
   fields:
     entity_id:
