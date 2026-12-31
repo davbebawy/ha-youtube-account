@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any
 
 from homeassistant.components.media_player import DOMAIN as MEDIA_PLAYER_DOMAIN
 from homeassistant.const import ATTR_ENTITY_ID, STATE_UNAVAILABLE
-from homeassistant.core import Context, HomeAssistant, State
+from homeassistant.core import (
+    Context,
+    Event,
+    EventStateChangedData,
+    HomeAssistant,
+    State,
+    callback,
+)
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers.event import async_track_state_change_event
 from homeassistant.util import dt as dt_util
 
 from .const import (
@@ -23,6 +33,11 @@ from .const import (
 from .coordinator import async_expand_list, async_get_account
 from .follow import last_watched, queued_on
 from .panel import WATCH_LATER, async_get_panel
+
+type Call = Callable[[str, str, dict[str, Any]], Awaitable[None]]
+
+# Seconds a TV gets to report the place it paused at.
+PAUSE_WAIT = 3
 
 
 def check_reachable(hass: HomeAssistant, entity_id: str) -> None:
@@ -88,36 +103,115 @@ async def async_move(
         )
         return
 
+    source_id = state.entity_id
     video: str = state.attributes["media_content_id"]
     extra: dict[str, Any] = {}
-    if place := _place(hass, state):
-        extra["position"] = place
     list_id = from_panel.state["list"] if from_panel else ""
     if to_panel is None:
         videos = [video, *await _rest_of_list(hass, list_id, video)]
         if list_id.startswith("RD"):
             extra["list_id"] = list_id
     elif from_panel is None:
-        videos = [video, *queued_on(hass, state.entity_id)]
+        videos = [video, *queued_on(hass, source_id)]
     else:
         videos = [video]
         if list_id:
             extra["list_id"] = list_id
-    data: dict[str, Any] = {
-        ATTR_ENTITY_ID: target,
-        "media_content_type": "playlist" if len(videos) > 1 else "video",
-        "media_content_id": ",".join(dict.fromkeys(videos)),
-    }
-    if extra:
-        data["extra"] = extra
-    await call(MEDIA_PLAYER_DOMAIN, "play_media", data)
+
+    async def play(place: int) -> None:
+        # Gone since the first check: Home Assistant would skip it silently.
+        check_reachable(hass, target)
+        data: dict[str, Any] = {
+            ATTR_ENTITY_ID: target,
+            "media_content_type": "playlist" if len(videos) > 1 else "video",
+            "media_content_id": ",".join(dict.fromkeys(videos)),
+        }
+        if place:
+            extra["position"] = place
+        if extra:
+            data["extra"] = extra
+        await call(MEDIA_PLAYER_DOMAIN, "play_media", data)
+
+    if from_panel is None and state.state != "paused":
+        await _async_play_from_tv(hass, state, call, play)
+        return
+    await play(_place(hass, state))
+    if state.state != "paused":
+        await _async_try(call, "media_pause", source_id)
+
+
+async def _async_try(call: Call, service: str, entity_id: str) -> bool:
+    """Pause or play a player when that is a courtesy; return whether it worked."""
     try:
-        await call(
-            MEDIA_PLAYER_DOMAIN, "media_pause", {ATTR_ENTITY_ID: state.entity_id}
-        )
+        await call(MEDIA_PLAYER_DOMAIN, service, {ATTR_ENTITY_ID: entity_id})
     except HomeAssistantError as err:
-        # Moved already; pausing the first player is a courtesy.
-        LOGGER.debug("Error pausing %s after the move: %s", state.entity_id, err)
+        LOGGER.debug("%s on %s failed: %s", service, entity_id, err)
+        return False
+    return True
+
+
+async def _async_play_from_tv(
+    hass: HomeAssistant,
+    state: State,
+    call: Call,
+    play: Callable[[int], Awaitable[None]],
+) -> None:
+    """Stop a playing TV, then play from the place it stopped at.
+
+    A TV can play at 2x and report 1x, so its place is a guess until it stops
+    and says where. A move that does not come through lets it play on.
+    """
+    place = _place(hass, state)
+    moved = False
+    try:
+        if (
+            await _async_try(call, "media_pause", state.entity_id)
+            # No position while playing is an ad: the pause would report the ad's.
+            and state.attributes.get("media_position")
+            and (stopped := await _async_paused(hass, state)) is not None
+            # Another length is an ad's too.
+            and stopped.attributes.get("media_duration")
+            == state.attributes.get("media_duration")
+        ):
+            place = _place(hass, stopped)
+        await play(place)
+        moved = True
+    finally:
+        if not moved:
+            await _async_try(call, "media_play", state.entity_id)
+
+
+async def _async_paused(hass: HomeAssistant, before: State) -> State | None:
+    """Return the player's state once it reads paused on the same video.
+
+    None when that does not come in PAUSE_WAIT seconds.
+    """
+    video = before.attributes["media_content_id"]
+    found: asyncio.Future[State] = hass.loop.create_future()
+
+    @callback
+    def check(state: State | None) -> None:
+        if (
+            not found.done()
+            and state is not None
+            and state.state == "paused"
+            and state.attributes.get("media_content_id") == video
+        ):
+            found.set_result(state)
+
+    @callback
+    def changed(event: Event[EventStateChangedData]) -> None:
+        check(event.data["new_state"])
+
+    unsub = async_track_state_change_event(hass, before.entity_id, changed)
+    check(hass.states.get(before.entity_id))
+    try:
+        async with asyncio.timeout(PAUSE_WAIT):
+            return await found
+    except TimeoutError:
+        return None
+    finally:
+        unsub()
 
 
 def _place(hass: HomeAssistant, state: State) -> int:
