@@ -54,6 +54,10 @@ STATE_SCHEMA = vol.Schema(
         vol.Optional("speed", default=1): vol.All(
             vol.Coerce(float), vol.Range(min=0.1, max=10)
         ),
+        # Its part in a group that plays in sync, with the leader's address.
+        vol.Optional("sync", default=""): vol.Match(
+            r"^((lead|follow) [0-9]{1,3}(\.[0-9]{1,3}){3})?$"
+        ),
     }
 )
 
@@ -69,6 +73,54 @@ class Panel:
         self.updated_at: datetime | None = None
         self.on_change: Callable[[], None] | None = None
         self._send: Callable[[dict[str, Any]], None] | None = None
+        # A sync command the panel has not reported on yet.
+        self.asked = ""
+        self._answered = False
+        # Joins that run with this panel as the leader.
+        self.joins = 0
+        self._news = asyncio.Event()
+
+    @property
+    def sync(self) -> str:
+        """Return its part in a group: "lead" or "follow" and the leader's address."""
+        return self.state["sync"] if self.connected else ""
+
+    @callback
+    def async_sync(self, command: str) -> None:
+        """Send a sync command; a panel that is away has no part to change."""
+        self.asked = command if self.connected else ""
+        self._answered = False
+        self._news.set()
+        if self.connected:
+            self.async_send("sync", command)
+
+    @property
+    def part(self) -> str:
+        """Return the part it was asked to take, else the one it has."""
+        return self.asked or self.sync
+
+    def _has_taken(self, command: str) -> bool:
+        """Return whether its report is what the command asks; lead has an address."""
+        if command == "lead":
+            return self.sync.startswith("lead ")
+        return (self.sync or "off") == command
+
+    async def async_wait_sync(self, command: str, seconds: float) -> bool:
+        """Return whether the panel reports it did this sync command in time.
+
+        Only a report after the command counts, and only while no other command
+        took its place.
+        """
+        try:
+            async with asyncio.timeout(seconds):
+                while not (self._answered and self._has_taken(command)):
+                    if self.asked != command:
+                        return False
+                    self._news.clear()
+                    await self._news.wait()
+        except TimeoutError:
+            return False
+        return True
 
     @property
     def connected(self) -> bool:
@@ -79,6 +131,11 @@ class Panel:
     def async_connect(self, send: Callable[[dict[str, Any]], None]) -> CALLBACK_TYPE:
         """Take a new subscription; return the function that ends it."""
         self._send = send
+        # It tells its part anew; the old one may have ended meanwhile.
+        self.state["sync"] = ""
+        if self.asked == "off":
+            # Perhaps never heard: it counts as in the group again if it says so.
+            self.asked = ""
         self._changed()
 
         @callback
@@ -95,6 +152,9 @@ class Panel:
         """Keep a state the panel sent."""
         self.state = STATE_SCHEMA(state)
         self.updated_at = dt_util.utcnow()
+        self._answered = True
+        if self._has_taken(self.asked):
+            self.asked = ""
         self._changed()
 
     def check_connected(self) -> None:
@@ -117,8 +177,22 @@ class Panel:
 
     @callback
     def _changed(self) -> None:
+        self._news.set()
+        self.async_refresh()
+
+    @callback
+    def async_refresh(self) -> None:
+        """Write the player's state again."""
         if self.on_change is not None:
             self.on_change()
+
+
+@callback
+def _async_group_changed(hass: HomeAssistant, panel: Panel) -> None:
+    """Let the other players show who is in the group now."""
+    for other in hass.data[DATA_PANELS].values():
+        if other is not panel:
+            other.async_refresh()
 
 
 @callback
@@ -161,7 +235,18 @@ def ws_connect(
     def send(message: dict[str, Any]) -> None:
         connection.send_message(websocket_api.event_message(msg["id"], message))
 
-    connection.subscriptions[msg["id"]] = panel.async_connect(send)
+    grouped = bool(panel.state["sync"])
+    disconnect = panel.async_connect(send)
+    if grouped:
+        _async_group_changed(hass, panel)
+
+    @callback
+    def ended() -> None:
+        disconnect()
+        if panel.state["sync"]:
+            _async_group_changed(hass, panel)
+
+    connection.subscriptions[msg["id"]] = ended
     connection.send_result(msg["id"])
     async_dispatcher_send(hass, SIGNAL_NEW_PANEL, panel)
 
@@ -183,7 +268,10 @@ def ws_state(
     if (panel := hass.data[DATA_PANELS].get(msg["unit"])) is None:
         connection.send_error(msg["id"], websocket_api.ERR_NOT_FOUND, "Connect first")
         return
+    before = panel.sync
     panel.async_update(msg["state"])
+    if panel.sync != before:
+        _async_group_changed(hass, panel)
     connection.send_result(msg["id"])
 
 

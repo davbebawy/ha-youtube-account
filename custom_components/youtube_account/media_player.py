@@ -23,12 +23,20 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import YouTubeAccountConfigEntry, youtube
 from .const import DOMAIN
 from .coordinator import async_get_account
+from .group import (
+    async_follows,
+    async_group_members,
+    async_join,
+    async_leader,
+    async_unjoin,
+)
 from .panel import (
     DATA_PANELS,
     SIGNAL_NEW_PANEL,
     UNIQUE_ID_PREFIX,
     WATCH_LATER,
     Panel,
+    async_get_panel,
     async_temporary_list,
     watch_link,
 )
@@ -70,6 +78,7 @@ class PanelPlayer(MediaPlayerEntity):
         | MediaPlayerEntityFeature.PREVIOUS_TRACK
         | MediaPlayerEntityFeature.PLAY_MEDIA
         | MediaPlayerEntityFeature.MEDIA_ENQUEUE
+        | MediaPlayerEntityFeature.GROUPING
     )
 
     def __init__(self, panel: Panel) -> None:
@@ -161,29 +170,59 @@ class PanelPlayer(MediaPlayerEntity):
         speed = self._open("speed")
         return {"speed": speed} if speed else None
 
+    @property
+    def group_members(self) -> list[str] | None:
+        """Return the players in sync with this one, the leader first."""
+        return async_group_members(self.hass, self._panel) or None
+
+    async def async_join_players(self, group_members: list[str]) -> None:
+        """Let other panels play what this one plays, in sync."""
+        panels = []
+        for entity_id in group_members:
+            if (panel := async_get_panel(self.hass, entity_id)) is None:
+                raise ServiceValidationError(
+                    translation_domain=DOMAIN,
+                    translation_key="not_a_panel",
+                    translation_placeholders={"entity_id": entity_id},
+                )
+            panels.append(panel)
+        await async_join(self.hass, self._panel, panels)
+
+    async def async_unjoin_player(self) -> None:
+        """Leave the group; the leader ends it."""
+        async_unjoin(self.hass, self._panel)
+
+    @callback
+    def _send(self, command: str, value: str | None = None) -> None:
+        """Send to the panel that rules: a follower would be put back at once."""
+        self._panel.check_connected()
+        async_leader(self.hass, self._panel).async_send(command, value)
+
     async def async_media_play(self) -> None:
         """Play."""
-        self._panel.async_send("play")
+        self._send("play")
 
     async def async_media_pause(self) -> None:
         """Pause."""
-        self._panel.async_send("pause")
+        self._send("pause")
 
     async def async_media_stop(self) -> None:
-        """Close the player."""
+        """Close the player; a follower leaves its group, or it would open again."""
+        if async_follows(self._panel):
+            async_unjoin(self.hass, self._panel)
         self._panel.async_send("close")
 
     async def async_media_next_track(self) -> None:
         """Play the next video."""
-        self._panel.async_send("next")
+        self._send("next")
 
     async def async_media_previous_track(self) -> None:
         """Play the previous video."""
-        self._panel.async_send("previous")
+        self._send("previous")
 
     async def async_media_seek(self, position: float) -> None:
         """Go to a second."""
-        self._panel.async_send("seek", str(round(position * 1000)))
+        self._send("seek", str(round(position * 1000)))
 
     async def async_play_media(
         self, media_type: MediaType | str, media_id: str, **kwargs: Any
@@ -210,13 +249,13 @@ class PanelPlayer(MediaPlayerEntity):
                     translation_placeholders={"media_id": media_id},
                 )
             if list_id == WATCH_LATER:
-                self._panel.async_send("watchLaterNext")
+                self._send("watchLaterNext")
             else:
-                self._panel.async_send("open", list_id)
+                self._send("open", list_id)
             return
         if enqueue == MediaPlayerEnqueue.ADD:
             for video in videos:
-                self._panel.async_send("queueAdd", video)
+                self._send("queueAdd", video)
             return
         list_id = str(extra.get("list_id") or "")
         if not list_id and len(videos) > 1:
@@ -225,4 +264,4 @@ class PanelPlayer(MediaPlayerEntity):
                 list_id = WATCH_LATER
             else:
                 list_id = await async_temporary_list(self.hass, videos)
-        self._panel.async_send("open", watch_link(videos[0], list_id, position))
+        self._send("open", watch_link(videos[0], list_id, position))

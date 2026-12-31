@@ -37,6 +37,7 @@ from .const import (
 )
 from .coordinator import async_expand_list, async_get_account
 from .follow import last_watched, queued_on
+from .group import async_group_members
 from .panel import WATCH_LATER, async_get_panel
 
 type Call = Callable[[str, str, dict[str, Any]], Awaitable[None]]
@@ -115,6 +116,15 @@ async def _async_move(
             translation_domain=DOMAIN, translation_key="nothing_to_move"
         )
     state = max(players, key=lambda s: (s.state != "paused", s.last_changed))
+    if (panel := async_get_panel(hass, state.entity_id)) is not None:
+        group = async_group_members(hass, panel)
+        if target in group:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="already_in_sync"
+            )
+        # A follower only shows what its leader plays.
+        if group and (leader := hass.states.get(group[0])) is not None:
+            state = leader
 
     async def call(domain: str, service: str, data: dict[str, Any]) -> None:
         await hass.services.async_call(

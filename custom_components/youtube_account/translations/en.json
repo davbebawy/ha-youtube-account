@@ -84,6 +84,15 @@
     },
     "player_offline": {
       "message": "{entity_id} is not connected."
+    },
+    "not_joined": {
+      "message": "{names} did not join. All screens must be on the same network, with Multiroom sync switched on in YouTube (Morphe settings, Misc, Remote control)."
+    },
+    "not_a_panel": {
+      "message": "{entity_id} cannot play in sync: only wall panels can."
+    },
+    "already_in_sync": {
+      "message": "It plays here already, in sync."
     }
   },
   "device": {
