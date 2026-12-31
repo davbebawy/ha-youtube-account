@@ -12,8 +12,10 @@
  * Account buttons call youtube_account.refresh_feed, .mark_watched,
  * .add_to_watch_later and .remove_from_watch_later. Play, Next and Queue
  * call youtube_account.play, which expands a Mix or playlist and calls
- * media_player.play_media on the YouTube on TV player. Resume and Move to
- * belong to the TV side: youtube_on_tv.resume and youtube_on_tv.transfer.
+ * media_player.play_media on the YouTube on TV player. Resume on a TV
+ * calls youtube_on_tv.resume, Move to calls youtube_account.move.
+ * Join lets another wall panel play the same in sync (media_player.join on the
+ * group's leader); Unjoin takes one out.
  * Play on a Watch Later video plays it and queues the videos below it (up
  * to 50 in all), sent to the player as one list. With YouTube closed on a
  * player that has an open action, every play opens YouTube first and waits
@@ -235,6 +237,27 @@ class YouTubeFeedCard extends HTMLElement {
   // A wall panel: Watch Later is its own list there, so it has nothing to follow.
   _isPanel(player) {
     return this._hass?.entities?.[player?.entity]?.platform === "youtube_account";
+  }
+
+  // The players in sync with this one, the leader first; empty without a group.
+  _group(player) {
+    const members = this._state(player.entity)?.attributes?.group_members || [];
+    return members.map((id) => this._players().find((p) => p.entity === id) || { entity: id });
+  }
+
+  // Only panels play in sync, and one that is off the network cannot join.
+  _syncButtons(player) {
+    if (!this._isPanel(player)) return "";
+    const group = this._group(player);
+    const leader = group[0] || player;
+    const inGroup = (o) => o.entity === player.entity || group.some((g) => g.entity === o.entity);
+    const free = this._players().filter(
+      (o) => this._isPanel(o) && !inGroup(o) && !["unavailable", "unknown"].includes(this._state(o.entity)?.state),
+    );
+    const button = (act, label, o, lead = "") =>
+      `<button class="act" data-act="${act}" ${lead}data-player="${esc(o.entity)}" ${this._busyAttr("player")}>${label} ${esc(this._playerName(o))}</button>`;
+    return free.map((o) => button("join", "Join", o, `data-lead="${esc(leader.entity)}" `)).join("")
+      + group.slice(1).map((o) => button("unjoin", "Unjoin", o)).join("");
   }
 
   // The last watched sensor belongs to YouTube on TV (resume is a TV action).
@@ -817,6 +840,19 @@ class YouTubeFeedCard extends HTMLElement {
           "player", // waits for the new player to start
         );
         break;
+      case "join": // the panel wakes and starts YouTube first: up to 45 s
+        // The one that joins starts to play last: stay on this player.
+        this._choice = this._target = this._targetPlayer().entity;
+        this._call(
+          "media_player",
+          "join",
+          { entity_id: el.dataset.lead, group_members: [el.dataset.player] },
+          `${this._playerName(player)} joined`,
+        );
+        break;
+      case "unjoin":
+        this._call("media_player", "unjoin", { entity_id: el.dataset.player }, `${this._playerName(player || { entity: el.dataset.player })} left the group`);
+        break;
       case "open":
         this._hold("player", () => this._ready(player));
         break;
@@ -1357,19 +1393,25 @@ class YouTubeFeedCard extends HTMLElement {
     const s = this._state(p.entity);
     const a = s?.attributes || {};
     const name = esc(this._playerName(p));
+    const group = this._group(p);
+    const inSync = group.length ? `<div class="muted">In sync: ${group.map((g) => esc(this._playerName(g))).join(", ")}</div>` : "";
     let panel;
     if (!s || ["off", "unavailable", "unknown"].includes(s.state)) {
       panel = this._offHint(p);
     } else if (s.state === "idle" || !a.media_content_id) {
       panel = `<div class="panel row"><span class="strong">${name}</span><span class="muted">Nothing playing</span>${this._laterButton(null)}</div>`;
+      // A group outlives its video: it can still be ended here.
+      if (group.length) panel += `<div class="panel">${inSync}<div class="acts wrap">${this._syncButtons(p)}</div></div>`;
     } else {
-      const others = players.filter((o) => o.entity !== p.entity);
+      // One in the group plays it already.
+      const others = players.filter((o) => o.entity !== p.entity && !group.some((g) => g.entity === o.entity));
       panel = `<div class="panel" data-np="${esc(p.entity)}">
         <div class="row"><span class="strong">${name}</span><span class="state">${esc(s.state)}</span></div>
         <div class="name">${esc(a.media_title || a.media_content_id)}</div>
         <div class="bar"><span class="np-fill"></span><span></span></div>
         <div class="muted mono np-time"></div>
-        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}${this._laterButton(a.media_content_id)}
+        ${inSync}
+        <div class="acts wrap">${others.map((o) => `<button class="act primary" data-act="move" data-from="${esc(p.entity)}" data-player="${esc(o.entity)}" ${this._busyAttr("player")}>Move to ${esc(this._playerName(o))}</button>`).join("")}${this._syncButtons(p)}${this._laterButton(a.media_content_id)}
           <a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>
       </div>`;
     }

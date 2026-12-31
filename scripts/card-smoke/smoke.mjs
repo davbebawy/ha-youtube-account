@@ -522,6 +522,55 @@ c6._hass = { ...c6._hass, states: { ...c6._hass.states, [K]: st("idle", {}) } };
 c6._laterNext();
 await settle();
 assert.deepEqual(calls, [["youtube_account", "play", { entity_id: K, media: "b", enqueue: "play" }]]);
+// Panels join the one that plays: a button per panel that is on, none for a TV.
+const D = "media_player.df21t_youtube", B = "media_player.bedside_portal_youtube";
+const vid = { media_content_id: "v1", media_title: "Vid", media_position: 5, media_duration: 511 };
+const grouped = (members, bedside = "unavailable") => ({ ...h6,
+  entities: { [P]: { platform: "youtube_on_tv" }, [K]: { platform: "youtube_account" }, [D]: { platform: "youtube_account" }, [B]: { platform: "youtube_account" } },
+  states: { ...h6.states, [P]: st("idle", {}), [B]: st(bedside, { friendly_name: "Bedside" }, bedside + members),
+    [K]: st("playing", { ...vid, friendly_name: "Kitchen", group_members: members }, String(members)),
+    [D]: st(members?.includes(D) ? "playing" : "idle", { ...(members?.includes(D) ? { ...vid, group_members: members } : {}), friendly_name: "DF21T" }, String(members)) } });
+const acts6 = (act) => [...c6.shadowRoot.querySelectorAll(`.live-np [data-act="${act}"]`)].map((e) => e.textContent);
+c6._choice = c6._target = K;
+c6.hass = grouped(null);
+assert.deepEqual(acts6("join"), ["Join DF21T"], "not exactly the panels that are on");
+assert.deepEqual(acts6("unjoin"), []);
+calls.length = 0;
+click(c6.shadowRoot.querySelector('[data-act="join"]'));
+assert.equal(c6.shadowRoot.querySelector('[data-act="move"]').disabled, true, "Move usable while a join runs");
+await settle();
+assert.deepEqual(calls, [["media_player", "join", { entity_id: K, group_members: [D] }]]);
+// In a group: its follower can leave, another panel joins the leader, also from the follower's view.
+c6.hass = grouped([K, D], "idle");
+for (const seen of [K, D]) {
+  c6._choice = c6._target = seen;
+  c6._renderLive();
+  assert.deepEqual(acts6("join"), ["Join Bedside"]);
+  assert.deepEqual(acts6("unjoin"), ["Unjoin DF21T"]);
+  assert.match(c6.shadowRoot.querySelector(".live-np").textContent, /In sync: Kitchen, DF21T/);
+  assert.equal(acts6("move").length, 2, "Move to a screen of the same group");
+  calls.length = 0;
+  click(c6.shadowRoot.querySelector('[data-act="join"]'));
+  await settle();
+  click(c6.shadowRoot.querySelector('[data-act="unjoin"]'));
+  await settle();
+  assert.deepEqual(calls, [["media_player", "join", { entity_id: K, group_members: [B] }], ["media_player", "unjoin", { entity_id: D }]]);
+}
+// The view stays on the player joined to, though the other starts later.
+c6._choice = c6._target = null;
+c6.hass = grouped(null);
+click(c6.shadowRoot.querySelector('[data-act="join"]'));
+await settle();
+assert.equal(c6._choice, K, "a join moved the view");
+// A group with no video open can still be ended.
+const idle6 = grouped([K, D]);
+c6.hass = { ...idle6, states: { ...idle6.states, [K]: st("idle", { friendly_name: "Kitchen", group_members: [K, D] }, "idle") } };
+assert.deepEqual(acts6("unjoin"), ["Unjoin DF21T"]);
+// A TV that plays has nobody to join it.
+c6._choice = c6._target = P;
+const tv6 = grouped(null, "idle");
+c6.hass = { ...tv6, states: { ...tv6.states, [P]: st("playing", vid, "tv") } };
+assert.deepEqual(acts6("join"), [], "a TV offers Join");
 c6.remove();
 console.log("card smoke: ok");
 process.exit(0);
