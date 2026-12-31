@@ -1,5 +1,7 @@
 """Panels that play in sync, as one player group.
 
+Not named group.py: Home Assistant loads that as a platform of its group integration.
+
 Morphe's Multiroom sync does the work between the panels. Each panel reports its
 part ("lead ADDRESS" or "follow ADDRESS"), so a group is only read here, never
 kept: it comes back by itself after a restart and ends when the panels end it.

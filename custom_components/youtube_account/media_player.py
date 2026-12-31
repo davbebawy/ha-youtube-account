@@ -23,7 +23,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import YouTubeAccountConfigEntry, youtube
 from .const import DOMAIN
 from .coordinator import async_get_account
-from .group import (
+from .multiroom import (
     async_follows,
     async_group_members,
     async_join,

@@ -37,7 +37,7 @@ from .const import (
 )
 from .coordinator import async_expand_list, async_get_account
 from .follow import last_watched, queued_on
-from .group import async_group_members
+from .multiroom import async_group_members
 from .panel import WATCH_LATER, async_get_panel
 
 type Call = Callable[[str, str, dict[str, Any]], Awaitable[None]]

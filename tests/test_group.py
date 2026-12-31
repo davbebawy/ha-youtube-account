@@ -119,7 +119,7 @@ async def test_join_adds_to_a_group(
 async def test_a_panel_that_does_not_join_is_named(
     hass: HomeAssistant, panels: list[FakePanel]
 ) -> None:
-    with patch("custom_components.youtube_account.group.JOIN_WAIT", 0.3):
+    with patch("custom_components.youtube_account.multiroom.JOIN_WAIT", 0.3):
         join = _join(hass, PANEL, TABLET)
         await _lead(panels[0], LEAD)
         with pytest.raises(HomeAssistantError) as err:
@@ -295,7 +295,7 @@ async def test_an_older_join_leaves_a_slow_leader_to_a_newer_one(
     hass: HomeAssistant, panels: list[FakePanel]
 ) -> None:
     kitchen, _, bedside = panels
-    with patch("custom_components.youtube_account.group.JOIN_WAIT", 0.1):
+    with patch("custom_components.youtube_account.multiroom.JOIN_WAIT", 0.1):
         first = _join(hass, PANEL, TABLET)
         assert (await kitchen.command())["value"] == "lead"
     second = _join(hass, PANEL, BEDSIDE)
@@ -345,7 +345,7 @@ async def test_a_member_that_cannot_lead_frees_its_old_leader(
 ) -> None:
     await _grouped(panels)
     with (
-        patch("custom_components.youtube_account.group.JOIN_WAIT", 0.1),
+        patch("custom_components.youtube_account.multiroom.JOIN_WAIT", 0.1),
         pytest.raises(HomeAssistantError),
     ):
         await _join(hass, TABLET, BEDSIDE)
