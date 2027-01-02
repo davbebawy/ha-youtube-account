@@ -41,6 +41,7 @@ from .const import (
     FEED_LIMIT,
     FEED_MAX,
     LOGGER,
+    MUSIC_CHIP,
     PLAYER_PLATFORMS,
     PLAYLIST_LIMIT,
     WATCH_LATER_SETTLE,
@@ -106,6 +107,15 @@ class FeedState:
     more: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class MusicState:
+    """The music part of the home feed as last read; kept in memory only."""
+
+    items: tuple[FeedItem, ...]
+    updated_at: datetime
+    more: str | None
+
+
 class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
     """Reads the home feed when asked; never on a timer."""
 
@@ -122,6 +132,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             always_update=False,
         )
         self.signed_in = True
+        self.music: MusicState | None = None
         self.turn = asyncio.Lock()
         self._refreshing = asyncio.Lock()
         # Videos marked watched here; later reads leave them out too, in case
@@ -240,9 +251,59 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         """Add the feed's next page to the items; nothing at the end of the feed."""
         if self.data is None or self.data.more is None:
             return
+        items, shorts, more = await self._async_read_page(self.data.more)
+        known = {item.id for item in self.data.items}
+        added = [item for item in items if item.id not in known]
+        merged = (*self.data.items, *self._unwatched(added))[:FEED_MAX]
+        self.async_set_updated_data(
+            replace(
+                self.data,
+                items=merged,
+                shorts_hidden=self.data.shorts_hidden + shorts,
+                more=more if len(merged) < FEED_MAX else None,
+            )
+        )
+
+    @_in_turn
+    async def async_music_feed(
+        self, max_age: timedelta | None = None, more: bool = False
+    ) -> MusicState:
+        """Return the home feed's Music filter; more adds its next page.
+
+        Read from YouTube when none was read yet, when the last read is older
+        than max_age (raised to the minimum time between reads), or always
+        without max_age. Nothing else reads it.
+        """
+        music = self.music
+        if music is not None and more:
+            if music.more is None:
+                return music
+            items, _, token = await self._async_read_page(music.more)
+            known = {item.id for item in music.items}
+            merged = (*music.items, *(i for i in items if i.id not in known))
+            token = token if len(merged) < FEED_MAX else None
+            self.music = MusicState(merged[:FEED_MAX], music.updated_at, token)
+        elif (
+            music is None
+            or max_age is None
+            or dt_util.utcnow() - music.updated_at >= max(max_age, self.min_refresh)
+        ):
+            items, _, token = await self._async_read_page(None, MUSIC_CHIP)
+            self.music = MusicState(tuple(items), dt_util.utcnow(), token)
+        assert self.music is not None  # noqa: S101
+        return replace(self.music, items=self._unwatched(self.music.items))
+
+    async def _async_read_page(
+        self, token: str | None, chip: str | None = None
+    ) -> tuple[list[FeedItem], int, str | None]:
+        """Read one part of the feed: its items, the Shorts left out, the next token."""
         try:
             items, refreshed, shorts, more = await self.hass.async_add_executor_job(
-                youtube.fetch_feed_page, self.cookies, FEED_LIMIT, self.data.more
+                youtube.fetch_feed_page,
+                self.cookies,
+                FEED_LIMIT,
+                token,
+                *((chip,) if chip else ()),
             )
         except youtube.SignedOut as err:
             self._set_signed_in(False)
@@ -258,17 +319,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             ) from err
         self._set_signed_in(True)
         self._store_cookies(refreshed)
-        known = {item.id for item in self.data.items}
-        added = [item for item in items if item.id not in known]
-        merged = (*self.data.items, *self._unwatched(added))[:FEED_MAX]
-        self.async_set_updated_data(
-            replace(
-                self.data,
-                items=merged,
-                shorts_hidden=self.data.shorts_hidden + shorts,
-                more=more if len(merged) < FEED_MAX else None,
-            )
-        )
+        return items, shorts, more
 
     @callback
     def _store_cookies(self, refreshed: str) -> None:
@@ -408,8 +459,13 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         data = self.data
         if data is None:
             return None
+        music = self.music.items if self.music else ()
         item = next(
-            (i for i in (*(data.watch_later or ()), *data.items) if i.id == video_id),
+            (
+                i
+                for i in (*(data.watch_later or ()), *data.items, *music)
+                if i.id == video_id
+            ),
             None,
         )
         # A live stream has no length; it starts where the TV decides.

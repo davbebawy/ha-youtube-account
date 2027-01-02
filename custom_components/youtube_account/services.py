@@ -38,6 +38,7 @@ SERVICE_PLAY = "play"
 SERVICE_MOVE = "move"
 SERVICE_REFRESH_FEED = "refresh_feed"
 SERVICE_LOAD_MORE = "load_more"
+SERVICE_MUSIC_FEED = "music_feed"
 SERVICE_MARK_WATCHED = "mark_watched"
 SERVICE_REMOVE_FROM_WATCH_LATER = "remove_from_watch_later"
 SERVICE_ADD_TO_WATCH_LATER = "add_to_watch_later"
@@ -49,6 +50,7 @@ ATTR_MEDIA = "media"
 ATTR_TARGET = "target"
 ATTR_VIDEO = "video"
 ATTR_MAX_AGE = "max_age"
+ATTR_MORE = "more"
 ATTR_VIDEOS = "videos"
 ATTR_MIN_PERCENT = "min_percent"
 # What a YouTube on TV player takes with a list: the TV's id for it, so a
@@ -77,6 +79,9 @@ FOLLOW_SCHEMA = vol.Schema(
     }
 )
 REFRESH_SCHEMA = vol.Schema({vol.Optional(ATTR_MAX_AGE): cv.positive_int})
+MUSIC_FEED_SCHEMA = REFRESH_SCHEMA.extend(
+    {vol.Optional(ATTR_MORE, default=False): cv.boolean}
+)
 VIDEO_SCHEMA = vol.Schema({vol.Required(ATTR_VIDEO): cv.string})
 MOVE_SCHEMA = vol.Schema(
     {vol.Required(ATTR_VIDEO): cv.string, vol.Optional(ATTR_AFTER): cv.string}
@@ -146,6 +151,18 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
     async def load_more(call: ServiceCall) -> None:
         await _account(hass).async_load_more()
 
+    async def music_feed(call: ServiceCall) -> ServiceResponse:
+        max_age = call.data.get(ATTR_MAX_AGE)
+        music = await _account(hass).async_music_feed(
+            timedelta(seconds=max_age) if max_age is not None else None,
+            call.data[ATTR_MORE],
+        )
+        return {
+            "items": [item.as_dict() for item in music.items],
+            "updated_at": music.updated_at.isoformat(),
+            "more": music.more is not None,
+        }
+
     async def mark_watched(call: ServiceCall) -> None:
         account = _account(hass)
         await account.async_mark_watched(_video_id(call.data[ATTR_VIDEO]))
@@ -172,6 +189,13 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
         return {"removed": removed}
 
     hass.services.async_register(DOMAIN, SERVICE_PLAY, play, PLAY_SCHEMA)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_MUSIC_FEED,
+        music_feed,
+        MUSIC_FEED_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
     hass.services.async_register(DOMAIN, SERVICE_MOVE, move, MOVE_TO_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_REFRESH_FEED, refresh_feed, REFRESH_SCHEMA

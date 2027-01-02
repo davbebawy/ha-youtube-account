@@ -1,3 +1,5 @@
 pytest-homeassistant-custom-component==0.13.366
+# The newest one lacks what the line above patches.
+habluetooth==7.2.1
 ruff==0.16.8
 yt-dlp==2026.07.04

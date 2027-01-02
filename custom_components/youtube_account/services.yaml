@@ -57,6 +57,18 @@ refresh_feed:
           max: 86400
           unit_of_measurement: s
 load_more:
+music_feed:
+  fields:
+    max_age:
+      selector:
+        number:
+          min: 0
+          max: 86400
+          unit_of_measurement: s
+    more:
+      default: false
+      selector:
+        boolean:
 mark_watched:
   fields:
     video:

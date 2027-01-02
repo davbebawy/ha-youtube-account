@@ -18,6 +18,7 @@ from homeassistant.loader import async_get_integration
 from .const import DOMAIN
 from .coordinator import YouTubeAccountCoordinator, cache_store
 from .follow import follow_store
+from .music import async_setup_music
 from .panel import async_setup_panels
 from .services import async_setup_services
 
@@ -42,6 +43,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Set up the actions and the feed card."""
     async_setup_services(hass)
     async_setup_panels(hass)
+    async_setup_music(hass)
     await _async_register_card(hass)
     return True
 

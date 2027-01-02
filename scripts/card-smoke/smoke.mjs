@@ -46,6 +46,7 @@ document.body.appendChild(card);
 card.hass = hass(10, "1");
 const r = card.shadowRoot;
 const click = (el) => el.dispatchEvent(new w.MouseEvent("click", { bubbles: true }));
+const fire2 = (el, type) => el.dispatchEvent(new w.Event(type, { bubbles: true }));
 const settle = () => new Promise((res) => setTimeout(res, 10));
 
 const img = r.querySelector(".thumb img");
@@ -862,6 +863,187 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
   assert.deepEqual(calls, [["select", "select_option", { entity_id: "select.kitchen_portal_panel_youtube_speed", option: "2x" }], ["switch", "toggle", { entity_id: "switch.kitchen_portal_panel_youtube_loop" }]]);
   click(toggle());
   assert.equal(np.querySelector("select"), null, "still open after a close");
+}
+// The tabs: YouTube Music from its own action, Music from Music Assistant.
+{
+  const M = "media_player.living_room_ma", N = "media_player.kitchen_ma", F = "media_player.floor_ma";
+  const IMG = "ab".repeat(32);
+  const asked = [];
+  let libraryFails = false;
+  let coverKey = "k";
+  let upNext = "Next one";
+  const ready = new Set();
+  const connection = { addEventListener: (n, f) => ready.add(f), removeEventListener: (n, f) => ready.delete(f) };
+  const answers = {
+    music_feed: (d) => ({ items: [{ kind: "video", id: d.more ? "m2" : "m1", title: d.more ? "Hymn" : "Song", channel: "Band", percent: 0, duration: 200, thumbnail: "t", url: "u", music: true }], updated_at: new Date().toISOString(), more: !d.more }),
+    get_library: (d) => {
+      if (libraryFails) throw new Error("server is down");
+      return { items: [{ media_type: d.media_type, uri: `library://${d.media_type}/1`, name: "Worship", version: "", image: `http://box:8095/imageproxy/${IMG}?size=0`, artists: [{ name: "Band" }] }] };
+    },
+    search: () => ({ tracks: [{ media_type: "track", uri: "apple://t", name: "Oceans", version: "Live", image: "https://is1-ssl.mzstatic.com/a/1000x1000bb.jpg", artists: [{ name: "UNITED" }], album: { name: "Zion" } }], artists: [{ media_type: "artist", uri: "apple://a", name: "UNITED <b>", image: "http://elsewhere/x.jpg" }], albums: [], playlists: [] }),
+    get_queue: (d, t) => ({ [t.entity_id]: { next_item: { media_item: { name: upNext, artists: [{ name: "Band" }] } } } }),
+  };
+  const music = (state = {}, members = []) => {
+    const h = grouped(null, "idle");
+    const f = 2 + 8 + 16 + 32 + 4096 + 32768 + 262144;
+    const song = { media_title: "Goodness", media_artist: "Bethel", media_duration: 300, media_position: 10, media_position_updated_at: new Date().toISOString(), entity_picture: "/api/pic", volume_level: 0.5, is_volume_muted: false, shuffle: false, repeat: "off", group_members: members };
+    return { ...h,
+      connection,
+      services: { youtube_account: { music_feed: {} } },
+      callService: async (...a) => { calls.push(a); },
+      callWS: async (m) => {
+        asked.push(m);
+        if (m.type === "youtube_account/music") return { entry_id: "E", covers: `/api/youtube_account/cover/${coverKey}/` };
+        return { response: answers[m.service](m.service_data, m.target) };
+      },
+      entities: { ...h.entities, [M]: { platform: "music_assistant" }, [N]: { platform: "music_assistant" }, [F]: { platform: "music_assistant" } },
+      states: { ...h.states,
+        "sensor.youtube_account_home_feed": st("3", { updated_at: new Date().toISOString(), items: [
+          { kind: "video", id: "v1", title: "Talk", channel: "C", percent: 0, thumbnail: "t", url: "u" },
+          { kind: "video", id: "s1", title: "Song on home", channel: "C", percent: 0, thumbnail: "t", url: "u", music: true },
+          { kind: "mix", id: "RDs1", title: "Mix", percent: 0, thumbnail: "t", url: "u", video_id: "s1" }] }, "music"),
+        [M]: st(state.m || "playing", { ...song, friendly_name: "Living Room (Music)", supported_features: f + 524288 }, `${state.m}${members}`),
+        [N]: st("idle", { friendly_name: "Kitchen (Music)", volume_level: 0.3, supported_features: f + 524288, group_members: [] }),
+        [F]: st("off", { friendly_name: "Floor (Music)", supported_features: f, mass_player_type: "group", group_members: [M, N] }) } };
+  };
+  const tab = (s) => click(root6.querySelector(`.tab[data-source="${s}"]`));
+  const titles = () => [...root6.querySelectorAll(".feed .name")].map((e) => e.textContent);
+  const np = root6.querySelector(".live-np");
+  if (dlg6.open) c6._closeDevices();
+  c6._config.player_options = {};
+  c6._choice = c6._target = K;
+  c6.hass = music();
+  assert.deepEqual([...root6.querySelectorAll(".tab")].map((e) => e.textContent), ["YouTube", "YouTube Music", "Music"]);
+  // Music and Mixes have left Home.
+  assert.deepEqual(titles(), ["Talk"]);
+  assert.deepEqual([...root6.querySelectorAll(".chip")].map((e) => e.dataset.filter), ["all", "playlist", "later"]);
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Kitchen", "a music player took over the YouTube tab");
+  assert.equal(asked.length, 0, "read for a tab that is not open");
+
+  tab("ytmusic");
+  await settle();
+  assert.deepEqual(titles(), ["Song"]);
+  assert.equal(root6.querySelector(".search-slot").hidden, true);
+  click(root6.querySelector('[data-act="more"]'));
+  await settle();
+  assert.deepEqual(asked.map((m) => [m.service, m.service_data]), [["music_feed", { max_age: 900 }], ["music_feed", { more: true }]]);
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Kitchen", "YouTube Music does not play on the YouTube players");
+
+  asked.length = 0;
+  tab("music");
+  await settle();
+  assert.deepEqual(asked.filter((m) => m.service === "get_library").map((m) => m.service_data), [{ config_entry_id: "E", media_type: "playlist", limit: 500, order_by: "name" }]);
+  assert.deepEqual(titles(), ["Worship"]);
+  assert.equal(root6.querySelector(".feed img").getAttribute("src"), `/api/youtube_account/cover/k/${IMG}`);
+  // Its players, its panel: title, next song, volume, no video buttons.
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Living Room");
+  assert.match(np.textContent, /Goodness.*Bethel.*Next: Next one - Band/s);
+  assert.equal(np.querySelector('[data-act="back"], [data-act="later-next"]'), null);
+  assert.equal(np.querySelector(".vol input").value, "50");
+  calls.length = 0;
+  for (const act of ["shuffle", "repeat", "playpause"]) click(np.querySelector(`[data-act="${act}"]`));
+  await settle();
+  assert.deepEqual(calls, [["media_player", "shuffle_set", { entity_id: M, shuffle: true }], ["media_player", "repeat_set", { entity_id: M, repeat: "all" }], ["media_player", "media_pause", { entity_id: M }]]);
+  // A playlist takes the queue's place.
+  const act = async (name) => {
+    calls.length = 0;
+    if (!root6.querySelector(`[data-act="${name}"]`)) click(root6.querySelector(".thumb"));
+    click(root6.querySelector(`[data-act="${name}"]`));
+    await settle();
+    return calls[0];
+  };
+  const playlist = { entity_id: M, media_id: "library://playlist/1", media_type: "playlist" };
+  assert.deepEqual(await act("song-play"), ["music_assistant", "play_media", { ...playlist, enqueue: "replace" }]);
+  upNext = "Worship song";
+  assert.deepEqual(await act("song-next"), ["music_assistant", "play_media", { ...playlist, enqueue: "next" }]);
+  assert.match(np.textContent, /Next: Worship song/, "the next song was not read again after a change of the queue");
+  assert.deepEqual(await act("song-radio"), ["music_assistant", "play_media", { ...playlist, enqueue: "replace", radio_mode: true }]);
+
+  // The list: everything that plays, then this tab's players; no sync or move across kinds.
+  click(root6.querySelector('[data-act="devices"]'));
+  assert.deepEqual(rows6(), [["Living Room", "Goodness - Bethel"], ["Kitchen", "Vid"], ["Floor", "Nothing playing", "Move here"], ["Kitchen", "Nothing playing", "Move here", "Sync"]]);
+  calls.length = 0;
+  act6("join", N);
+  await settle();
+  act6("move", N);
+  await settle();
+  assert.deepEqual(calls, [["media_player", "join", { entity_id: M, group_members: [N] }], ["music_assistant", "transfer_queue", { entity_id: N, source_player: M, auto_play: true }]]);
+  // A player of the other kind opens its tab.
+  click(root6.querySelector('[data-act="devices"]'));
+  act6("target", K);
+  assert.equal(c6._source, "youtube");
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Kitchen");
+  assert.deepEqual(titles(), ["Talk"]);
+  tab("music");
+  await settle();
+
+  // Search: after a rest in the typing, and the field stays as it is.
+  asked.length = 0;
+  const box = root6.querySelector(".search-slot input");
+  for (const text of ["oce", "oceans", "oceans "]) { box.value = text; fire2(box, "input"); }
+  await new Promise((res) => setTimeout(res, 450));
+  assert.deepEqual(asked.filter((m) => m.service === "search").map((m) => m.service_data.name), ["oceans"]);
+  assert.equal(root6.querySelector(".search-slot input"), box, "typing lost its field");
+  assert.deepEqual(titles(), ["Oceans (Live)", "UNITED <b>"]);
+  assert.deepEqual([...root6.querySelectorAll(".feed img")].map((e) => e.getAttribute("src")), ["https://is1-ssl.mzstatic.com/a/300x300bb.jpg"]);
+  assert.deepEqual(await act("song-play"), ["music_assistant", "play_media", { entity_id: M, media_id: "apple://t", media_type: "track", enqueue: "play" }]);
+  click(root6.querySelector('[data-filter="artist"]'));
+  assert.deepEqual(titles(), ["UNITED <b>"]);
+  box.value = "";
+  fire2(box, "input");
+  await settle();
+  // An error shows, and Refresh tries again.
+  libraryFails = true;
+  click(root6.querySelector('[data-act="refresh"]'));
+  await settle();
+  assert.match(root6.querySelector(".live-head .warn").textContent, /server is down/);
+  libraryFails = false;
+  click(root6.querySelector('[data-act="refresh"]'));
+  await settle();
+  assert.deepEqual(titles(), ["Worship"]);
+  // A dashboard edit gives the card its config again: the tab stays, with a filter it has.
+  c6.setConfig({ ...c6._config });
+  c6.hass = music();
+  await settle();
+  assert.deepEqual([c6._source, c6._filter, titles()], ["music", "playlist", ["Worship"]]);
+  // Home Assistant restarted under an open page: the covers get their new links.
+  coverKey = "k2";
+  assert.equal(ready.size, 1, "listens more than once");
+  const cover = () => root6.querySelector(".feed img")?.getAttribute("src");
+  const good = c6._hass.callWS;
+  const reads = () => asked.filter((m) => m.service === "get_library").length;
+  const before = reads();
+  // Music Assistant is not back yet: the library stays, and it is asked again.
+  c6._hass.callWS = async () => { throw new Error("not running"); };
+  for (const f of ready) f();
+  await settle();
+  assert.deepEqual([titles(), cover()], [["Worship"], `/api/youtube_account/cover/k/${IMG}`], "a reconnect emptied the library");
+  assert.ok(c6._coverTimer, "no second try");
+  c6._hass.callWS = good;
+  await c6._checkCovers();
+  assert.deepEqual([cover(), reads()], [`/api/youtube_account/cover/k2/${IMG}`, before]);
+  // The same while the pop-up was closed.
+  c6.remove();
+  assert.equal(ready.size, 0, "a closed card still listens");
+  coverKey = "k3";
+  document.body.appendChild(c6);
+  await settle();
+  assert.equal(cover(), `/api/youtube_account/cover/k3/${IMG}`);
+  // The action comes later than the page: the tab is read when it appears.
+  c6._wanted = "ytmusic";
+  c6._songs = {};
+  c6.hass = { ...music(), services: {} };
+  assert.equal(c6._source, "youtube");
+  c6.hass = music();
+  await settle();
+  assert.deepEqual([c6._source, titles()], ["ytmusic", ["Song"]]);
+  tab("music");
+  await settle();
+  // Synced by hand: the group shows, one volume each.
+  c6.hass = music({}, [M, N]);
+  assert.equal(root6.querySelector(".dev-pill span").textContent, "Living Room + Kitchen");
+  tab("youtube");
+  c6._config.player_options = {};
 }
 // Leaving the page closes the list: it lies above everything.
 window.dispatchEvent(new w.Event("location-changed"));

@@ -41,6 +41,7 @@
  *     or { entity: media_player.x, action: script.y, step: 2 }: the script gets level, 0-100;
  *     default for a wall panel: number.<panel>_volume; volume: false shows none
  *   (per player) more: [card, ...]  # cards under More controls, shown for this player only
+ *   music: false                 # no Music tab (default: one when Music Assistant has a player)
  *   exclude: [media_player.x]    # with no players list: players to leave out
  *   layout: auto                 # auto | list | grid (auto: grid from 520 px)
  *   ios_browser: brave           # optional: "Here" links open in Brave on iPhone/iPad
@@ -72,7 +73,7 @@ const SEEK_SETTLE_MS = 4000;
 // The level for an unmute when the one before it is not known.
 const UNMUTE_LEVEL = 20;
 // Home Assistant's MediaPlayerEntityFeature bits.
-const FEATURE = { seek: 2, mute: 8, previous: 16, next: 32, stop: 4096 };
+const FEATURE = { seek: 2, mute: 8, previous: 16, next: 32, stop: 4096, shuffle: 32768, repeat: 262144, group: 524288 };
 // Overlay actions that go to the YouTube account, not the TV: they hold no buttons.
 const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
 // Actions that take their tile off the list, so another slides under the pointer.
@@ -81,13 +82,29 @@ const LEAVE_ACTS = new Set([...ACCOUNT_ACTS, "next", "add"]);
 // A landscape phone (about 750 px inside a pop-up) gets both.
 const GRID_MIN_WIDTH = 520;
 const SIDE_MIN_WIDTH = 720;
-const FILTERS = [
+// The tabs, each with its filters. Music leaves the home feed for a tab of its
+// own; without that tab the home feed keeps it, and FILTERS_ALL.
+const SOURCES = { youtube: "YouTube", ytmusic: "YouTube Music", music: "Music" };
+const FILTERS_ALL = [
   ["all", "All"],
   ["video", "Videos"],
   ["mix", "Mixes"],
   ["playlist", "Playlists"],
   ["later", "Watch Later"],
 ];
+const FILTERS = {
+  youtube: [["all", "All"], ["playlist", "Playlists"], ["later", "Watch Later"]],
+  ytmusic: [["all", "All"], ["video", "Videos"], ["mix", "Mixes"]],
+  // Music Assistant's media types; all is for search results.
+  music: [["playlist", "Playlists"], ["album", "Albums"], ["artist", "Artists"], ["track", "Tracks"], ["podcast", "Podcasts"], ["radio", "Radio"]],
+};
+const FIRST_FILTER = { youtube: "all", ytmusic: "all", music: "playlist" };
+// Where Music Assistant's search puts each media type, in the order shown.
+const FOUND_IN = { track: "tracks", artist: "artists", album: "albums", playlist: "playlists", podcast: "podcasts", radio: "radio" };
+const LIBRARY_MAX = 500;
+const LIBRARY_AGE_MS = 10 * 60 * 1000;
+const SEARCH_MAX = 20;
+const SEARCH_WAIT_MS = 400;
 
 const esc = (s) =>
   String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -136,6 +153,10 @@ const ICON = {
   skip: line('<path d="M5 5l9 7-9 7z"/><path d="M19 5v14"/>'),
   back: line('<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5L4.5 8.7"/><path d="M4.5 4v4.7h4.7"/>', 26),
   forward: line('<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5l2.4 2.2"/><path d="M19.5 4v4.7h-4.7"/>', 26),
+  speaker: line('<rect x="6" y="2.5" width="12" height="19" rx="2"/><circle cx="12" cy="14.5" r="3.5"/><path d="M12 6.5h.01"/>'),
+  shuffle: line('<path d="M3 6h3.5l9 12H21M3 18h3.5l2.6-3.4M13 9.4L15.5 6H21M18.5 3.5L21 6l-2.5 2.5M18.5 15.5L21 18l-2.5 2.5"/>', 20),
+  repeat: line('<path d="M4 11V9a3 3 0 0 1 3-3h13M20 13v2a3 3 0 0 1-3 3H4M17.5 3.5L20 6l-2.5 2.5M6.5 15.5L4 18l2.5 2.5"/>', 20),
+  radio: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="2"/><path d="M8 8a5.7 5.7 0 0 0 0 8M16 8a5.7 5.7 0 0 1 0 8M5 5a9.9 9.9 0 0 0 0 14M19 5a9.9 9.9 0 0 1 0 14"/></svg>',
   volume: line('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/>', 20),
   close: line('<path d="M6 6l12 12M18 6L6 18"/>'),
   play: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>',
@@ -168,6 +189,13 @@ class YouTubeFeedCard extends HTMLElement {
     this._refreshed = false;
     this._target = this._load("target");
     this._choice = null; // the player picked in Now playing on this visit
+    this._musicTarget = this._load("target:music"); // the same two for the Music tab
+    this._musicChoice = null;
+    this._wanted = this._load("source") || "youtube"; // the tab: see _source
+    this._songs = this._songs || {}; // YouTube Music, as read by this page: { items, more, updated_at, busy, error }
+    this._library = this._library || new Map(); // Music Assistant media type to { items, at, busy, error }
+    this._search = this._search || { text: "", found: null, busy: false, error: null };
+    this._upNext = null; // { key, text } of the music player shown
     this._np = {}; // Now playing clock per player: see _anchor
     this._queue = null; // { id, items } of the target player's queue list
     this._gone = new Set(); // queued, saved or marked watched on this visit: off home at once
@@ -196,6 +224,7 @@ class YouTubeFeedCard extends HTMLElement {
       this._renderLive();
     }
     this._syncVolumes();
+    this._listenReady();
     if (first) this._maybeRefresh();
     this._syncQueue();
     for (const el of this._allNpCards()) el.hass = hass;
@@ -214,6 +243,9 @@ class YouTubeFeedCard extends HTMLElement {
     this._tick = setInterval(() => this._tickNp(), 1000);
     // A pop-up re-attaches the card each time it opens: read the feed again if it's old.
     this._refreshed = false;
+    if (this._search?.busy && this._hass) this._find(this._search.text); // closed while it searched
+    this._listenReady();
+    this._checkCovers();
     this._maybeRefresh();
     this._syncQueue();
   }
@@ -224,6 +256,9 @@ class YouTubeFeedCard extends HTMLElement {
     this._unsubQueue();
     this._closeDevices();
     this._endSlide();
+    clearTimeout(this._searchTimer);
+    clearTimeout(this._coverTimer);
+    this._listenReady(); // not connected: stops listening
   }
 
   getCardSize() {
@@ -260,7 +295,226 @@ class YouTubeFeedCard extends HTMLElement {
     return this._hass?.states?.[entityId];
   }
 
+  // The tabs there are: YouTube Music needs its action, Music a Music Assistant player.
+  _sources() {
+    const music = this._config.music !== false && this._playerIds("music_assistant").length > 0;
+    return ["youtube", ...(this._hass?.services?.youtube_account?.music_feed ? ["ytmusic"] : []), ...(music ? ["music"] : [])];
+  }
+
+  // The media players of these integrations. Home Assistant gives a new entity
+  // list only when one is added, removed or changed, so that is when it is read.
+  _playerIds(...platforms) {
+    const entities = this._hass?.entities || {};
+    if (this._idsOf !== entities) {
+      this._idsOf = entities;
+      this._ids = new Map();
+    }
+    const key = platforms.join();
+    if (!this._ids.has(key)) {
+      this._ids.set(key, Object.keys(entities).filter((id) => id.startsWith("media_player.") && platforms.includes(entities[id].platform)).sort());
+    }
+    return this._ids.get(key);
+  }
+
+  get _source() {
+    return this._sources().includes(this._wanted) ? this._wanted : "youtube";
+  }
+
+  _showSource(source) {
+    if (source === this._source) return;
+    this._wanted = source;
+    this._save("source", source);
+    this._readFor = source;
+    this._filter = source === "music" && this._search.text ? "all" : FIRST_FILTER[source];
+    this._confirm = false;
+    this._picked = null;
+    this._settings = null;
+    this._renderSettings();
+    this._render();
+    this._syncQueue();
+    this._readSource();
+  }
+
+  // Reads what the open tab shows, when it is not here yet or old.
+  _readSource(force = false) {
+    if (!this._hass || !this.isConnected) return;
+    if (this._source === "ytmusic") this._readSongs(force ? {} : { max_age: this._config.max_age });
+    if (this._source === "music" && !this._search.text) {
+      if (this._filter === "all") this._filter = FIRST_FILTER.music;
+      this._readLibrary(force);
+    }
+  }
+
+  // An action that answers with data.
+  async _ask(domain, service, service_data, target) {
+    const answer = await this._hass.callWS({ type: "call_service", domain, service, service_data, ...(target ? { target } : {}), return_response: true });
+    return answer?.response || {};
+  }
+
+  async _readSongs(data) {
+    if (this._songs.busy) return;
+    this._songs = { ...this._songs, busy: true, error: null };
+    this._render();
+    try {
+      this._songs = { ...(await this._ask("youtube_account", "music_feed", data)), busy: false };
+    } catch (err) {
+      this._songs = { ...this._songs, busy: false, error: err.message || "Could not read YouTube Music" };
+    }
+    this._render();
+  }
+
+  // Which Music Assistant to ask, and where its covers are.
+  async _musicServer() {
+    const server = await this._hass.callWS({ type: "youtube_account/music" });
+    this._covers = server.covers;
+    return server.entry_id;
+  }
+
+  // Home Assistant may have restarted while this page stayed open or the pop-up was
+  // closed: the covers then have new links. What was read stays; only the links
+  // change. Music Assistant can take a while to be back, so a few more tries.
+  async _checkCovers(wait = 10000) {
+    clearTimeout(this._coverTimer);
+    if (!this._covers || !this.isConnected) return;
+    const had = this._covers;
+    try {
+      await this._musicServer();
+    } catch (err) {
+      if (this.isConnected && wait <= 160000) this._coverTimer = setTimeout(() => this._checkCovers(wait * 2), wait);
+      return;
+    }
+    if (this._covers !== had) this._render();
+  }
+
+  _listenReady() {
+    const conn = this.isConnected ? this._hass?.connection : null;
+    if (conn === (this._readyConn || null)) return;
+    this._readyConn?.removeEventListener?.("ready", this._onReady);
+    this._readyConn = conn;
+    this._onReady = this._onReady || (() => this._checkCovers());
+    conn?.addEventListener?.("ready", this._onReady);
+  }
+
+  async _readLibrary(force = false) {
+    const type = this._filter;
+    const had = this._library.get(type);
+    if (had?.busy || (!force && had?.items && Date.now() - had.at < LIBRARY_AGE_MS)) return;
+    this._library.set(type, { ...had, busy: true, error: null });
+    this._render();
+    try {
+      const config_entry_id = await this._musicServer();
+      const { items } = await this._ask("music_assistant", "get_library", { config_entry_id, media_type: type, limit: LIBRARY_MAX, order_by: "name" });
+      this._library.set(type, { items: (items || []).map((i) => this._song(i)), at: Date.now() });
+    } catch (err) {
+      this._library.set(type, { ...had, busy: false, error: err.message || "Could not read Music Assistant" });
+    }
+    this._render();
+  }
+
+  // Search as it is typed, once the typing rests; an older answer that comes late is dropped.
+  _typed(typed) {
+    const was = this._search.text;
+    const text = typed.trim();
+    if (text === was) return; // a space at the end: the search under way goes on
+    clearTimeout(this._searchTimer);
+    this._search = { ...this._search, text };
+    if (!text) {
+      this._search = { text: "", found: null, busy: false, error: null };
+      if (this._filter === "all") this._filter = FIRST_FILTER.music;
+      this._render();
+      this._readLibrary();
+      return;
+    }
+    if (!was) this._filter = "all";
+    this._search = { ...this._search, busy: true, error: null };
+    this._render();
+    this._searchTimer = setTimeout(() => this._find(this._search.text), SEARCH_WAIT_MS);
+  }
+
+  async _find(text) {
+    let found = null;
+    let error = null;
+    try {
+      const config_entry_id = await this._musicServer();
+      const answer = await this._ask("music_assistant", "search", { config_entry_id, name: text, limit: SEARCH_MAX });
+      found = Object.values(FOUND_IN).flatMap((key) => answer[key] || []).map((i) => this._song(i));
+    } catch (err) {
+      error = err.message || "Could not search";
+    }
+    if (this._search.text !== text) return;
+    this._search = { text, found, error, busy: false };
+    this._render();
+  }
+
+  // A Music Assistant item as a tile.
+  _song(i) {
+    const by = (i.artists || []).map((a) => a.name).filter(Boolean).join(", ");
+    return {
+      kind: "song",
+      type: i.media_type,
+      id: i.uri,
+      title: i.version ? `${i.name} (${i.version})` : i.name,
+      by: [by, i.media_type === "track" && i.album?.name].filter(Boolean).join(" - "),
+      image: i.image,
+    };
+  }
+
+  // A cover's link: from the Music Assistant server through Home Assistant, from Apple
+  // in the size of a tile. Another plain http link would not load on an https page.
+  _cover(url) {
+    if (!url) return "";
+    const own = /\/imageproxy\/([0-9a-f]{64})/.exec(url);
+    if (own) return this._covers ? `${this._covers}${own[1]}` : "";
+    if (!url.startsWith("https://")) return "";
+    return /^https:\/\/[^/]+\.mzstatic\.com\//.test(url) ? url.replace(/\/\d+x\d+bb\.(jpg|png)$/, "/300x300bb.jpg") : url;
+  }
+
+  _songItems() {
+    if (!this._search.text) return this._library.get(this._filter)?.items || [];
+    return (this._search.found || []).filter((i) => this._filter === "all" || i.type === this._filter);
+  }
+
+  // Plays on a music player. A list takes the queue's place; a track goes in front of it.
+  _playSong(item, enqueue, done, radio_mode = false) {
+    const target = this._targetPlayer();
+    if (!target) return this._showToast("No music player is on", true);
+    const list = item.type !== "track" || radio_mode;
+    this._call("music_assistant", "play_media", {
+      entity_id: target.entity,
+      media_id: item.id,
+      media_type: item.type,
+      enqueue: enqueue === "play" && list ? "replace" : enqueue,
+      ...(radio_mode ? { radio_mode } : {}),
+    }, `${done} on ${this._playerName(target)}`, "music").then((ok) => {
+      if (!ok) return;
+      this._upNext = null; // the queue is another one now
+      this._syncUpNext();
+    });
+  }
+
+  _isMusic(player) {
+    return this._hass?.entities?.[player?.entity]?.platform === "music_assistant";
+  }
+
+  // Whether the open tab plays on this player.
+  _fits(player) {
+    return this._isMusic(player) === (this._source === "music");
+  }
+
+  _musicPlayers() {
+    if (this._config.music === false) return [];
+    const entities = this._hass?.entities || {};
+    const exclude = this._config.exclude || [];
+    return this._playerIds("music_assistant")
+      .filter((id) => !entities[id].hidden && !exclude.includes(id) && this._state(id))
+      .map((entity) => ({ ...this._config.player_options?.[entity], entity }));
+  }
+
   _players() {
+    return [...this._videoPlayers(), ...this._musicPlayers()];
+  }
+
+  _videoPlayers() {
     if (this._config.players?.length) {
       return this._config.players.map((p) => (typeof p === "string" ? { entity: p } : p));
     }
@@ -268,10 +522,8 @@ class YouTubeFeedCard extends HTMLElement {
     const entities = this._hass?.entities || {};
     const options = this._config.player_options || {};
     const exclude = this._config.exclude || [];
-    return Object.keys(entities)
-      .filter((id) => id.startsWith("media_player.") && ["youtube_on_tv", "youtube_account"].includes(entities[id].platform))
+    return this._playerIds("youtube_on_tv", "youtube_account")
       .filter((id) => !entities[id].hidden && !exclude.includes(id) && this._state(id))
-      .sort()
       .map((entity) => ({ ...options[entity], entity }));
   }
 
@@ -282,7 +534,9 @@ class YouTubeFeedCard extends HTMLElement {
 
   // The players in sync with this one, the leader first; empty without a group.
   _group(player) {
-    const members = this._state(player.entity)?.attributes?.group_members || [];
+    const a = this._state(player.entity)?.attributes;
+    // A fixed Music Assistant group is one player: its members are not synced by hand.
+    const members = (a?.mass_player_type !== "group" && a?.group_members) || [];
     return members.map((id) => this._players().find((p) => p.entity === id) || { entity: id });
   }
 
@@ -295,6 +549,7 @@ class YouTubeFeedCard extends HTMLElement {
   _volume(player) {
     let opt = player.volume;
     if (opt === undefined && this._isPanel(player)) opt = player.entity.replace(/^media_player\.(.+)_youtube$/, "number.$1_volume");
+    if (opt === undefined && this._isMusic(player)) opt = player.entity;
     if (!opt) return null;
     const { entity, action, step } = typeof opt === "string" ? { entity: opt } : opt;
     const s = this._state(entity);
@@ -358,7 +613,7 @@ class YouTubeFeedCard extends HTMLElement {
     if (this._slide === el) return;
     this._endSlide();
     this._slide = el;
-    this._slideVideo = this._state(el.dataset.player)?.attributes?.media_content_id;
+    this._slideVideo = this._mediaId(this._state(el.dataset.player)?.attributes);
     this._slideUp = () => {
       clearTimeout(this._slideTimer);
       this._slideTimer = setTimeout(() => {
@@ -440,7 +695,7 @@ class YouTubeFeedCard extends HTMLElement {
   _rowControls(o) {
     if (!this._inUse(o)) return "";
     const stop = this._can(o.entity, FEATURE.stop)
-      ? `<button class="ctl" data-act="stop" data-player="${esc(o.entity)}" aria-label="Close the video on ${esc(this._playerName(o))}">${ICON.stop}</button>` : "";
+      ? `<button class="ctl" data-act="stop" data-player="${esc(o.entity)}" aria-label="${this._isMusic(o) ? "Stop the music" : "Close the video"} on ${esc(this._playerName(o))}">${ICON.stop}</button>` : "";
     return `<div class="dev-ctl">${this._volumeRow(o) || '<span class="vol"></span>'}${this._playButton(o)}${stop}</div>`;
   }
 
@@ -448,6 +703,13 @@ class YouTubeFeedCard extends HTMLElement {
   _transport(p) {
     const button = (act, icon, label, on, text = "") =>
       on ? `<button class="ctl" data-act="${act}" data-player="${esc(p.entity)}" aria-label="${label}">${icon}${text}</button>` : "";
+    if (this._isMusic(p)) {
+      const a = this._state(p.entity)?.attributes || {};
+      const mode = (act, icon, label, feature, on, text = "") =>
+        this._can(p.entity, feature) ? `<button class="ctl ${on ? "on" : ""}" data-act="${act}" data-player="${esc(p.entity)}" aria-label="${label}" aria-pressed="${on}">${icon}${text}</button>` : "";
+      const repeat = a.repeat || "off";
+      return `<div class="transport">${mode("shuffle", ICON.shuffle, `Shuffle: ${a.shuffle ? "on" : "off"}`, FEATURE.shuffle, !!a.shuffle)}${button("previous", ICON.previous, "Previous", this._can(p.entity, FEATURE.previous))}${this._playButton(p, "big")}${button("skip", ICON.skip, "Next", this._can(p.entity, FEATURE.next))}${mode("repeat", ICON.repeat, `Repeat: ${repeat}`, FEATURE.repeat, repeat !== "off", repeat === "one" ? "<small>1</small>" : "")}</div>`;
+    }
     const seek = this._seekable(p);
     return `<div class="transport">${button("previous", ICON.previous, "Previous video", this._can(p.entity, FEATURE.previous))}${button("back", ICON.back, "Back 10 seconds", seek, "<small>10</small>")}${this._playButton(p, "big")}${button("forward", ICON.forward, "Forward 30 seconds", seek, "<small>30</small>")}${button("skip", ICON.skip, "Next video", this._can(p.entity, FEATURE.next))}</div>`;
   }
@@ -503,10 +765,15 @@ class YouTubeFeedCard extends HTMLElement {
   // A video is open there, playing or paused.
   _inUse(player) {
     const s = this._state(player.entity);
-    return !!s?.attributes?.media_content_id && !["off", "idle", "standby", "unavailable", "unknown"].includes(s.state);
+    return !!(this._isMusic(player) ? this._mediaId(s?.attributes) : s?.attributes?.media_content_id) && !["off", "idle", "standby", "unavailable", "unknown"].includes(s.state);
+  }
+
+  _mediaId(a) {
+    return a?.media_content_id || a?.media_title;
   }
 
   _deviceIcon(player) {
+    if (this._isMusic(player)) return ICON.speaker;
     if (this._isPanel(player)) return ICON.panel;
     return /mac|laptop|computer|\bpc\b/i.test(this._playerName(player)) ? ICON.laptop : ICON.tv;
   }
@@ -530,10 +797,10 @@ class YouTubeFeedCard extends HTMLElement {
     // A member the card leaves out (hidden, exclude) can still be taken out of sync.
     const known = this._players();
     const all = [...known, ...group.filter((g) => !known.some((o) => o.entity === g.entity))];
-    const on = all.filter((o) => !this._offline(o));
+    const on = all.filter((o) => !this._offline(o) && (this._fits(o) || this._inUse(o)));
     const used = on.filter((o) => this._inUse(o) || inGroup(o)).sort((a, b) => rank(a) - rank(b));
     const ready = on.filter((o) => !used.includes(o));
-    const off = all.filter((o) => this._offline(o));
+    const off = all.filter((o) => this._offline(o) && this._fits(o));
     const section = (title, list) => (list.length ? `<h3>${title}</h3>${list.map((o) => this._deviceRow(o, p, group)).join("")}` : "");
     const folded = off.length
       ? `<button class="dev-off" data-act="devices-off" aria-expanded="${!!this._showOff}">${off.length} offline ${ICON.chevron}</button>${this._showOff ? off.map((o) => `<div class="dev gone"><span class="dev-pick">${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${esc(this._playerName(o))}</span></span></span></div>`).join("") : ""}`
@@ -548,19 +815,21 @@ class YouTubeFeedCard extends HTMLElement {
     // A move ends what the source plays, so it waits for a join, and a join for it.
     const joining = at <= 0 && this._joining.has(o.entity);
     const leads = this._group(o)[0];
-    let note = state === "off" ? "YouTube is closed" : "Nothing playing";
-    if (joining) note = "Joining, this can take 45 s";
+    const music = this._isMusic(o);
+    let note = state === "off" && !music ? "YouTube is closed" : "Nothing playing";
+    if (joining) note = music ? "Joining" : "Joining, this can take 45 s";
     else if (leads && leads.entity !== o.entity) note = `In sync with ${this._playerName(leads)}`;
-    else if (this._inUse(o)) note = `${state === "paused" ? "Paused: " : ""}${a.media_title || a.media_content_id}`;
+    else if (this._inUse(o)) note = `${state === "paused" ? "Paused: " : ""}${a.media_title || a.media_content_id}${music && a.media_artist ? ` - ${a.media_artist}` : ""}`;
     const id = `data-player="${esc(o.entity)}"`;
     const name = esc(this._playerName(o));
     let acts = "";
     if (at > 0) {
       acts = `<button class="dev-act on" data-act="unjoin" ${id} aria-label="Take ${name} out of sync" title="Take out of sync">${ICON.check}Synced</button>`;
-    } else if (at < 0 && o.entity !== p.entity && this._inUse(p)) {
-      acts = `<button class="dev-act" data-act="move" data-from="${esc(p.entity)}" ${id} aria-label="Move the video to ${name}" ${this._joining.size ? "disabled" : this._busyAttr("player")}>Move here</button>`;
-      if (this._isPanel(p) && this._isPanel(o)) {
-        acts += `<button class="dev-act" data-act="join" data-lead="${esc((group[0] || p).entity)}" ${id} aria-label="Play in sync on ${name}" ${joining ? "disabled" : this._busyAttr("player")}>${joining ? "Joining" : "Sync"}</button>`;
+    } else if (at < 0 && o.entity !== p.entity && this._inUse(p) && music === this._isMusic(p)) {
+      acts = `<button class="dev-act" data-act="move" data-from="${esc(p.entity)}" ${id} aria-label="Move the ${music ? "music" : "video"} to ${name}" ${this._joining.size ? "disabled" : this._busyAttr(music ? "music" : "player")}>Move here</button>`;
+      const pairs = music ? [p, o].every((x) => this._can(x.entity, FEATURE.group)) : this._isPanel(p) && this._isPanel(o);
+      if (pairs) {
+        acts += `<button class="dev-act" data-act="join" data-lead="${esc((group[0] || p).entity)}" ${id} aria-label="Play in sync on ${name}" ${joining ? "disabled" : this._busyAttr(music ? "music" : "player")}>${joining ? "Joining" : "Sync"}</button>`;
       }
     }
     const here = o.entity === p.entity;
@@ -645,7 +914,7 @@ class YouTubeFeedCard extends HTMLElement {
 
   // The queue of a player: YouTube on TV's to-do list on the same device.
   _queueId(player) {
-    if (!player) return null;
+    if (!player || this._isMusic(player)) return null;
     if (player.queue) return player.queue;
     const entities = this._hass?.entities || {};
     const device = entities[player.entity]?.device_id;
@@ -658,6 +927,7 @@ class YouTubeFeedCard extends HTMLElement {
   // Follow the target player's queue list; its items come by subscription,
   // since a reorder leaves the list's state (a count) as it was.
   _syncQueue() {
+    this._syncUpNext();
     const id = this.isConnected ? this._queueId(this._targetPlayer()) : null;
     if (id === this._queueSub?.id) return;
     this._unsubQueue();
@@ -671,6 +941,33 @@ class YouTubeFeedCard extends HTMLElement {
         this._setQueue({ id, items: msg.items || [] });
       }, { type: "todo/item/subscribe", entity_id: id })
       .catch(() => null);
+  }
+
+  // The song after this one. Music Assistant's queue action tells only that; read
+  // once per song, and only while it shows.
+  _songKey(p) {
+    const a = this._state(p.entity)?.attributes || {};
+    return [p.entity, this._mediaId(a), a.shuffle, a.repeat].join("|");
+  }
+
+  async _syncUpNext() {
+    const p = this._source === "music" && this.isConnected ? this._targetPlayer() : null;
+    const key = p && this._inUse(p) ? this._songKey(p) : null;
+    if (key === (this._upNext?.key ?? null)) return;
+    this._upNext = key && { key, text: "" };
+    if (!key) return;
+    let text = "";
+    try {
+      const queue = (await this._ask("music_assistant", "get_queue", {}, { entity_id: p.entity }))[p.entity];
+      const next = queue?.next_item;
+      const song = next?.media_item;
+      text = [song?.name || next?.name, (song?.artists || []).map((x) => x.name).join(", ")].filter(Boolean).join(" - ");
+    } catch (err) {
+      return; // not worth a message: the line stays away
+    }
+    if (this._upNext?.key !== key) return;
+    this._upNext = { key, text };
+    this._renderLive();
   }
 
   _unsubQueue() {
@@ -694,18 +991,33 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   _playerName(p) {
-    return p.name || this._state(p.entity)?.attributes?.friendly_name?.replace(/^YouTube on | YouTube$/, "") || p.entity;
+    return p.name || this._state(p.entity)?.attributes?.friendly_name?.replace(/^YouTube on | YouTube$| \(Music\)$/, "") || p.entity;
   }
 
   // The player every action goes to: picked on this visit, else the one
   // playing (the latest to start), else the last pick, else the first.
   _targetPlayer() {
-    const players = this._players();
+    const players = this._players().filter((p) => this._fits(p));
+    const music = this._source === "music";
     const find = (id) => id && players.find((p) => p.entity === id);
     const playing = players
       .filter((p) => this._state(p.entity)?.state === "playing")
       .sort((a, b) => (this._state(a.entity).last_changed < this._state(b.entity).last_changed ? 1 : -1))[0];
-    return find(this._choice) || playing || find(this._target) || players[0];
+    const on = players.find((p) => !this._offline(p));
+    return find(music ? this._musicChoice : this._choice) || playing || find(music ? this._musicTarget : this._target) || (music && on) || players[0];
+  }
+
+  // Keeps a player picked; one of the other kind opens its tab.
+  _choose(player) {
+    if (this._isMusic(player)) {
+      this._musicChoice = this._musicTarget = player.entity;
+      this._save("target:music", player.entity);
+      this._showSource("music");
+    } else {
+      this._choice = this._target = player.entity;
+      this._save("target", player.entity);
+      if (this._source === "music") this._showSource("youtube");
+    }
   }
 
   _keyOf(ids) {
@@ -719,7 +1031,7 @@ class YouTubeFeedCard extends HTMLElement {
   // a player added or removed changes the layout.
   _feedKey() {
     const ids = [this._config.feed || DEFAULT_FEED, this._watchLaterId(), "binary_sensor.youtube_account_signed_in"];
-    return `${this._keyOf(ids)}#${this._players().map((p) => p.entity).join(",")}`;
+    return `${this._source}#${this._sources()}#${this._keyOf(ids)}#${this._players().map((p) => p.entity).join(",")}`;
   }
 
   _liveKey() {
@@ -749,6 +1061,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._hass
       .callService("youtube_account", "refresh_feed", { max_age: this._config.max_age })
       .catch((err) => this._showToast(err.message || "Could not read the feed", true));
+    this._readSource();
   }
 
   // Actions
@@ -1127,7 +1440,7 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       }
       case "stop":
-        this._call("media_player", "media_stop", { entity_id: el.dataset.player }, `Closed on ${this._playerName(player || { entity: el.dataset.player })}`, null);
+        this._call("media_player", "media_stop", { entity_id: el.dataset.player }, `${this._isMusic(player) ? "Stopped" : "Closed"} on ${this._playerName(player || { entity: el.dataset.player })}`, null);
         break;
       case "mute":
         this._toggleMute(el.dataset.player);
@@ -1150,8 +1463,7 @@ class YouTubeFeedCard extends HTMLElement {
         this._renderDevices();
         break;
       case "target":
-        this._choice = this._target = el.dataset.player;
-        this._save("target", this._target);
+        this._choose(player || { entity: el.dataset.player });
         this._closeDevices();
         this._renderLive();
         this._syncOverlay(); // open icons depend on the player
@@ -1179,6 +1491,7 @@ class YouTubeFeedCard extends HTMLElement {
         this._confirm = false;
         this._picked = null;
         this._render();
+        if (this._source === "music" && !this._search.text) this._readLibrary();
         break;
       case "remove":
         this._pick(null);
@@ -1202,10 +1515,44 @@ class YouTubeFeedCard extends HTMLElement {
         this._leaveLater(ids, `Removed ${ids.length} from Watch Later`);
         break;
       }
+      case "source":
+        this._showSource(el.dataset.source);
+        break;
+      case "song-play":
+        if (item) this._playSong(item, "play", "Playing");
+        break;
+      case "song-next":
+        if (item) this._playSong(item, "next", "Plays next");
+        break;
+      case "song-add":
+        if (item) this._playSong(item, "add", "Added to the queue");
+        break;
+      case "song-radio":
+        if (item) this._playSong(item, "play", "Radio started", true);
+        break;
+      case "shuffle":
+        this._call("media_player", "shuffle_set", { entity_id: el.dataset.player, shuffle: !this._state(el.dataset.player)?.attributes?.shuffle }, null, null);
+        break;
+      case "repeat": {
+        const order = ["off", "all", "one"];
+        const now = order.indexOf(this._state(el.dataset.player)?.attributes?.repeat);
+        this._call("media_player", "repeat_set", { entity_id: el.dataset.player, repeat: order[(now + 1) % 3] }, null, null);
+        break;
+      }
       case "refresh":
+        if (this._source !== "youtube") {
+          this._library.clear();
+          if (this._search.text) this._find(this._search.text);
+          this._readSource(true);
+          break;
+        }
         this._call("youtube_account", "refresh_feed", {}, "Feed updated");
         break;
       case "more":
+        if (this._source === "ytmusic") {
+          this._readSongs({ more: true });
+          break;
+        }
         this._call("youtube_account", "load_more", {});
         break;
       case "unqueue":
@@ -1244,6 +1591,11 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "move":
         this._closeDevices();
+        if (this._isMusic(player)) {
+          this._musicChoice = null; // follow the music
+          this._call("music_assistant", "transfer_queue", { entity_id: player.entity, source_player: el.dataset.from, auto_play: true }, `Moved to ${this._playerName(player)}`, "music");
+          break;
+        }
         this._call(
           "youtube_account",
           "move",
@@ -1254,7 +1606,7 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "join": // the panel wakes and starts YouTube first: up to 45 s
         // The one that joins starts to play last: stay on this player.
-        this._choice = this._target = this._targetPlayer().entity;
+        this._choose(this._targetPlayer());
         this._join(player, el.dataset.lead);
         break;
       case "unjoin":
@@ -1299,6 +1651,8 @@ class YouTubeFeedCard extends HTMLElement {
 
   // The items on show: the feed, or Watch Later (its videos have no kind).
   _items() {
+    if (this._source === "music") return this._songItems();
+    if (this._source === "ytmusic") return this._songs.items || [];
     if (this._filter === "later") {
       const items = this._laterItems().map((i) => ({ ...i, kind: "video", later: true }));
       // A drag's new order shows until the account answers.
@@ -1402,11 +1756,22 @@ class YouTubeFeedCard extends HTMLElement {
       this._shown = mode;
       this._frame(root);
     }
+    if (this._readFor !== this._source) { // a tab that came or went by itself
+      this._readFor = this._source;
+      Promise.resolve().then(() => this._readSource());
+    }
+    if (!this._filterList().some(([key]) => key === this._filter)) {
+      this._filter = FIRST_FILTER[this._source];
+      Promise.resolve().then(() => this._readSource()); // its list may not be read yet
+    }
     // Another filter is another list: no place to keep.
-    const same = this._shownFilter === this._filter;
-    this._shownFilter = this._filter;
+    const shown = `${this._source}|${this._filter}`;
+    const same = this._shownFilter === shown;
+    this._shownFilter = shown;
     const draw = () => {
+      this._part(".live-tabs", this._tabs());
       this._part(".live-head", this._header(feed));
+      root.querySelector(".search-slot").hidden = this._source !== "music";
       this._liveParts();
       this._part(".live-filters", this._filters(feed));
       this._patchFeed();
@@ -1424,10 +1789,12 @@ class YouTubeFeedCard extends HTMLElement {
     const open = this._dialog()?.open;
     this._closeDevices();
     root.innerHTML = `${this._style()}<ha-card class="${this._side ? "wide" : "narrow"}">
+      <div class="live-tabs"></div>
       <div class="layout">
         <div class="main">
           <div class="live-head"></div>
           <div class="settings-slot"></div>
+          <div class="search-slot" hidden><input type="search" placeholder="Search music" aria-label="Search music" autocomplete="off" value="${esc(this._search.text)}"></div>
           ${this._side ? "" : live}
           <div class="live-filters"></div>
           <div class="feed ${this._grid ? "grid" : "list"}"></div>
@@ -1464,13 +1831,14 @@ class YouTubeFeedCard extends HTMLElement {
     card.addEventListener("input", (ev) => {
       if (this._settings && ev.target.matches?.(".settings input")) this._settings.value = ev.target.value;
       if (ev.target.matches?.(".vol input, .seek")) this._startSlide(ev.target);
+      if (ev.target.matches?.(".search-slot input")) this._typed(ev.target.value);
     });
     card.addEventListener("change", (ev) => {
       const el = ev.target;
       if (el.matches?.(".vol input")) this._setVolume(el.dataset.player, Number(el.value));
       if (el.matches?.(".seek")) {
         // Another video began under the finger: its place is not this one's.
-        const same = !this._slide || this._slideVideo === this._state(el.dataset.player)?.attributes?.media_content_id;
+        const same = !this._slide || this._slideVideo === this._mediaId(this._state(el.dataset.player)?.attributes);
         this._endSlide();
         if (same) this._seekTo(el.dataset.player, Number(el.value));
         this._renderLive();
@@ -1546,6 +1914,7 @@ class YouTubeFeedCard extends HTMLElement {
   // (and its loaded picture); a changed one keeps its picture.
   _patchFeed() {
     const feed = this.shadowRoot.querySelector(".feed");
+    feed.classList.toggle("songs", this._source === "music");
     if (this._filter === "later") feed.dataset.dragList = "later";
     else delete feed.dataset.dragList;
     const old = new Map([...feed.children].map((el) => [el._key, el]));
@@ -1606,7 +1975,7 @@ class YouTubeFeedCard extends HTMLElement {
   // them and their state.
   async _mountNpCards() {
     const player = this._targetPlayer();
-    const lists = [["", this._config.now_playing_cards], [player?.entity, this._moreOpen && player?.more]]
+    const lists = [["", this._source !== "music" && this._config.now_playing_cards], [player?.entity, this._moreOpen && player?.more]]
       .filter(([, list]) => Array.isArray(list) && list.length);
     if (lists.some(([key]) => !this._npCards.has(key))) {
       if (this._npBuilding === this._npGen) return;
@@ -1703,7 +2072,33 @@ class YouTubeFeedCard extends HTMLElement {
     return this._savedMins ?? mins;
   }
 
+  _tabs() {
+    const sources = this._sources();
+    if (sources.length < 2) return "";
+    return `<div class="tabs" role="group" aria-label="Source">${sources.map((s) => `<button class="tab ${s === this._source ? "on" : ""}" data-act="source" data-source="${s}" aria-pressed="${s === this._source}">${SOURCES[s]}</button>`).join("")}</div>`;
+  }
+
+  _plainHeader(title, status) {
+    return `<div class="head">
+      <div class="titles"><div class="title">${title}</div><div class="sub">${status}</div></div>
+      <button class="icon" data-act="refresh" aria-label="Refresh" data-tip="Read it now">${ICON.refresh}</button>
+    </div>`;
+  }
+
   _header(feed) {
+    if (this._source === "music") {
+      const s = this._search;
+      const at = s.text ? s : this._library.get(this._filter) || {};
+      const n = this._songItems().length;
+      const status = at.error ? `<span class="warn">${esc(at.error)}</span>`
+        : at.busy ? (s.text ? "Searching" : "Reading the library")
+          : s.text ? `${n} found` : n >= LIBRARY_MAX ? `The first ${n} of your library. Search for the rest.` : `${n} in your library`;
+      return this._plainHeader("Music Assistant", status);
+    }
+    if (this._source === "ytmusic") {
+      const s = this._songs;
+      return this._plainHeader("Music for you", s.error ? `<span class="warn">${esc(s.error)}</span>` : s.busy ? "Reading" : s.updated_at ? `Updated ${esc(ago(s.updated_at))}` : "");
+    }
     const signedIn = this._state("binary_sensor.youtube_account_signed_in")?.state !== "off";
     const mins = this._minRefresh(feed);
     const status = feed.state === "unavailable"
@@ -1730,12 +2125,18 @@ class YouTubeFeedCard extends HTMLElement {
     return `<div class="hint">YouTube is closed on ${name}. Open it on the TV first.</div>`;
   }
 
+  _filterList() {
+    const source = this._source;
+    if (source === "youtube" && !this._sources().includes("ytmusic")) return FILTERS_ALL;
+    return [...(source === "music" && this._search.text ? [["all", "All"]] : []), ...FILTERS[source]];
+  }
+
   _filters(feed) {
-    const shorts = feed.attributes.shorts_hidden;
+    const shorts = this._source === "youtube" && feed.attributes.shorts_hidden;
     const later = this._filter === "later";
     const count = this._laterItems().length;
     const name = (key, label) => (key === "later" && count ? `${label} ${count}` : label);
-    return `<div class="chips">${FILTERS.map(([key, label]) => `<button class="chip ${this._filter === key ? "on" : ""}" data-act="filter" data-filter="${key}">${name(key, label)}</button>`).join("")}
+    return `<div class="chips">${this._filterList().map(([key, label]) => `<button class="chip ${this._filter === key ? "on" : ""}" data-act="filter" data-filter="${key}">${name(key, label)}</button>`).join("")}
       ${shorts && !later ? `<span class="muted">${shorts} Shorts hidden</span>` : ""}</div>
       ${later ? this._cleanBar() : ""}`;
   }
@@ -1761,17 +2162,21 @@ class YouTubeFeedCard extends HTMLElement {
 
   // The feed as rows, each with a key that stays with its video.
   _feedRows() {
+    if (this._source === "music") return this._songRows();
+    const songs = this._source === "ytmusic";
     const later = this._filter === "later";
     const off = later ? new Set() : this._offHome();
+    // Music has a tab of its own, so it is not on this one.
+    const apart = !songs && !later && this._sources().includes("ytmusic");
     const items = this._items()
       .filter((i) => later || this._filter === "all" || i.kind === this._filter)
-      .filter((i) => !off.has(i.id));
-    const more = !later && this._state(this._config.feed || DEFAULT_FEED)?.attributes?.more
+      .filter((i) => !off.has(i.id) && !(apart && (i.music || i.kind === "mix")));
+    const more = !later && (songs ? this._songs.more : this._state(this._config.feed || DEFAULT_FEED)?.attributes?.more)
       ? [{ key: "more", html: `<button class="act more" data-act="more" ${this._busyAttr("account")}>More videos</button>` }]
       : [];
     if (!items.length) {
       const unread = later && this._state(this._watchLaterId())?.state === "unknown";
-      return [{ key: "empty", html: `<div class="empty">${unread ? "Watch Later is not read yet. Try Refresh." : "Nothing here. Try Refresh."}</div>` }, ...more];
+      return [{ key: "empty", html: `<div class="empty">${songs && this._songs.busy ? "Reading YouTube Music" : unread ? "Watch Later is not read yet. Try Refresh." : "Nothing here. Try Refresh."}</div>` }, ...more];
     }
     const seen = new Map();
     const rows = items.map((i) => {
@@ -1798,9 +2203,43 @@ class YouTubeFeedCard extends HTMLElement {
     return [...rows, ...more];
   }
 
+  _songRows() {
+    const items = this._songItems();
+    const at = this._search.text ? this._search : this._library.get(this._filter);
+    if (!items.length) {
+      const text = at?.error ? "Could not read it. Try Refresh." : at?.busy || !at ? "Reading" : this._search.text ? "Nothing found." : "None in your library.";
+      return [{ key: "empty", html: `<div class="empty">${text}</div>` }];
+    }
+    const seen = new Set();
+    return items.filter((i) => !seen.has(i.id) && seen.add(i.id)).map((i) => ({
+      key: i.id,
+      html: `<div class="item song">
+        <div class="thumb cover" data-act="pick" data-id="${esc(i.id)}" role="button" tabindex="0" aria-expanded="false" aria-label="Actions for ${esc(i.title)}">
+          ${this._cover(i.image) ? `<img src="${esc(this._cover(i.image))}" alt="" loading="lazy">` : ICON.speaker}
+        </div>
+        <div class="meta">
+          <div class="name" title="${esc(i.title)}">${esc(i.title)}</div>
+          <div class="muted">${esc(this._filter === "all" ? [i.type[0].toUpperCase() + i.type.slice(1), i.by].filter(Boolean).join(" - ") : i.by)}</div>
+        </div>
+      </div>`,
+    }));
+  }
+
   // The actions of one feed item, as icons on top of its thumbnail (the
   // whole row on a phone). Each icon's label says what it does.
   _overlay(i) {
+    if (i.kind === "song") {
+      const song = (act, icon, label, primary) =>
+        `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(i.id)}" aria-label="${label}" data-tip="${label}" ${this._busyAttr("music")}>${icon}</button>`;
+      const live = i.type === "radio";
+      const buttons = [
+        song("song-play", ICON.play, "Play now", true),
+        live ? "" : song("song-next", ICON.next, "Play next"),
+        live ? "" : song("song-add", ICON.add, "Add to queue"),
+        ["track", "artist", "album", "playlist"].includes(i.type) ? song("song-radio", ICON.radio, "Start a radio from it") : "",
+      ].filter(Boolean);
+      return `<div class="ov" data-act="unpick" style="--n:${buttons.length};--half:${Math.ceil(buttons.length / 2)}">${buttons.join("")}</div>`;
+    }
     const btn = (act, icon, label, primary = false, id = i.id) =>
       `<button class="ov-btn ${primary ? "primary" : ""}" data-act="${act}" data-id="${esc(id)}" aria-label="${label}" data-tip="${label}" ${act === "play" || ACCOUNT_ACTS.has(act) ? "" : this._busyAttr("player")}>${icon}</button>`;
     const here = `<a class="ov-btn" href="${esc(this._hereUrl(i.url))}" target="_blank" rel="noopener" aria-label="Play on this device" data-tip="Play on this device">${ICON.here}</a>`;
@@ -1835,7 +2274,7 @@ class YouTubeFeedCard extends HTMLElement {
   _continue() {
     const s = this._state(this._sessionId());
     const a = s?.attributes;
-    if (!a?.video_id || a.playing) return "";
+    if (this._source === "music" || !a?.video_id || a.playing) return "";
     const pct = a.duration ? Math.min(100, (a.position / a.duration) * 100) : 0;
     const left = a.queue_left ? ` ${a.queue_left} more in its queue.` : "";
     const target = this._targetPlayer();
@@ -1882,19 +2321,40 @@ class YouTubeFeedCard extends HTMLElement {
     const s = this._state(p.entity);
     const a = s?.attributes || {};
     let body;
-    if (!s || ["off", "unavailable", "unknown"].includes(s.state)) {
+    if (this._isMusic(p)) {
+      body = this._songPlaying(p);
+    } else if (!s || ["off", "unavailable", "unknown"].includes(s.state)) {
       body = this._offHint(p);
     } else if (s.state === "idle" || !a.media_content_id) {
       body = `<div class="row"><span class="muted">Nothing playing. Pick a video.</span>${this._laterButton(null)}</div>`;
     } else {
       body = `<div class="np-video"><img src="https://i.ytimg.com/vi/${encodeURIComponent(a.media_content_id)}/mqdefault.jpg" alt="">
           <div class="np-meta"><div class="name">${esc(a.media_title || a.media_content_id)}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>
-        ${this._seekable(p) ? `<input class="seek" type="range" data-act="seek" data-player="${esc(p.entity)}" min="0" max="${Math.round(a.media_duration)}" step="1" aria-label="Place in the video">` : ""}
+        ${this._seekBar(p, a)}
         ${this._transport(p)}
         ${this._npVolumes(p)}
         <div class="acts wrap">${this._laterButton(a.media_content_id)}<a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>`;
     }
     return `<div class="panel" ${this._inUse(p) ? `data-np="${esc(p.entity)}"` : ""}>${this._devicePill(p)}${body}${this._moreControls(p)}</div>`;
+  }
+
+  _songPlaying(p) {
+    const s = this._state(p.entity);
+    const a = s?.attributes || {};
+    if (this._offline(p)) return '<div class="hint">This player is not reachable. Pick another one above.</div>';
+    if (!this._inUse(p)) return '<div class="muted">Nothing playing. Pick some music.</div>';
+    const art = a.entity_picture ? this._hass.hassUrl?.(a.entity_picture) ?? a.entity_picture : "";
+    const next = this._upNext?.key === this._songKey(p) && this._upNext.text;
+    return `<div class="np-video"><div class="np-art">${art ? `<img src="${esc(art)}" alt="">` : ICON.speaker}</div>
+        <div class="np-meta"><div class="name">${esc(a.media_title || "Music")}</div><div class="muted">${esc([a.media_artist, a.media_album_name].filter(Boolean).join(" - "))}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>
+      ${this._seekBar(p, a)}
+      ${this._transport(p)}
+      ${this._npVolumes(p)}
+      ${next ? `<div class="muted next">Next: ${esc(next)}</div>` : ""}`;
+  }
+
+  _seekBar(p, a) {
+    return this._seekable(p) ? `<input class="seek" type="range" data-act="seek" data-player="${esc(p.entity)}" min="0" max="${Math.round(a.media_duration)}" step="1" aria-label="Place in the ${this._isMusic(p) ? "track" : "video"}">` : "";
   }
 
   // The picked player's volume; in a group one slider for each member, by name.
@@ -1911,24 +2371,25 @@ class YouTubeFeedCard extends HTMLElement {
   _anchor(entity) {
     const s = this._state(entity);
     const a = s?.attributes || {};
-    if (!a.media_content_id) return null;
+    const vid = this._mediaId(a);
+    if (!vid) return null;
     const at = a.media_position_updated_at ? new Date(a.media_position_updated_at).getTime() : Date.now();
     const pos = Number(a.media_position) || 0;
     const playing = s.state === "playing";
-    const key = `${a.media_content_id}|${s.state}`;
+    const key = `${vid}|${s.state}`;
     const old = this._np[entity];
     if (old && old.key === key && old.reportAt === at) return old;
     const same = old && old.key === key;
     // Right after a seek a report far from its place is from before it: passed over,
     // and the next one counts.
-    const sought = old?.sought && old.vid === a.media_content_id;
+    const sought = old?.sought && old.vid === vid;
     const settling = sought && Date.now() - old.sought < SEEK_SETTLE_MS;
     if (settling && Math.abs(pos - this._posAt(old)) >= 5) {
       return (this._np[entity] = { ...old, key, playing, pos: this._posAt(old), at: Date.now(), reportAt: at });
     }
     const keep = { sought: settling ? old.sought : 0, before: null };
     const report = { reportAt: at, reportPos: pos, dur: a.media_duration };
-    const given = Number(a.speed ?? a.playback_speed) || 0;
+    const given = this._isMusic({ entity }) ? 1 : Number(a.speed ?? a.playback_speed) || 0;
     if (same && (!given || given === old.rate) && Math.abs(pos - this._posAt(old, at)) < 1.5) {
       return (this._np[entity] = { ...old, ...report, ...keep });
     }
@@ -1938,8 +2399,8 @@ class YouTubeFeedCard extends HTMLElement {
       const r = (pos - old.reportPos) / ((at - old.reportAt) / 1000);
       if (r >= 0.2 && r <= 4.5) rate = Math.round(r * 4) / 4;
     }
-    if (!rate) rate = old && old.vid === a.media_content_id ? old.rate : 1;
-    return (this._np[entity] = { key, vid: a.media_content_id, pos, at, rate, playing, ...report, ...keep });
+    if (!rate) rate = old && old.vid === vid ? old.rate : 1;
+    return (this._np[entity] = { key, vid, pos, at, rate, playing, ...report, ...keep });
   }
 
   _posAt(n, t = Date.now()) {
@@ -2000,6 +2461,15 @@ class YouTubeFeedCard extends HTMLElement {
       .dev-list h3 { margin: 0; padding: 14px 8px 4px; font-size: 13px; font-weight: 600; color: var(--yt-muted); }
       .dev-list h3:first-child { padding-top: 4px; }
       .vol { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+      .tabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid var(--divider-color, #2e2e2e); overflow-x: auto; scrollbar-width: none; }
+      .tab { flex: none; min-height: 44px; padding: 0 14px; border: 0; border-bottom: 3px solid transparent; background: none; color: var(--yt-muted); font-size: 15px; font-weight: 600; cursor: pointer; }
+      .tab.on { border-color: var(--yt-accent); color: var(--primary-text-color); }
+      .tab:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: -2px; }
+      .search-slot input { width: 100%; box-sizing: border-box; min-height: 44px; padding: 0 16px; border: 1px solid var(--divider-color, #2e2e2e); border-radius: 22px; background: var(--yt-surface); color: var(--primary-text-color); font: inherit; font-size: 16px; }
+      .np-art { flex: none; display: flex; align-items: center; justify-content: center; width: 72px; height: 72px; border-radius: 10px; overflow: hidden; background: #2b3a4a; color: #fff; }
+      .np-art img { width: 100% !important; height: 100%; border-radius: 0 !important; }
+      .next { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .ctl.on { color: var(--yt-accent); }
       .ctl { position: relative; flex: none; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 22px; background: none; color: var(--primary-text-color); cursor: pointer; }
       .ctl small { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 8px; font-weight: 700; }
       .ctl.big { width: 48px; height: 48px; border-radius: 24px; background: var(--yt-accent); color: var(--text-primary-color, #fff); }
@@ -2116,6 +2586,10 @@ class YouTubeFeedCard extends HTMLElement {
       .q-btn { width: 36px; height: 36px; border: 0; border-radius: 18px; background: transparent; color: var(--yt-muted); display: flex; align-items: center; justify-content: center; cursor: pointer; }
       .toast { position: fixed; z-index: 12; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px); background: var(--primary-text-color); color: var(--card-background-color, #000); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
       .narrow .layout { display: block; }
+      .thumb.cover { aspect-ratio: 1; display: flex; align-items: center; justify-content: center; color: var(--yt-muted); }
+      .feed.songs.grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+      .feed.songs.grid .ov { aspect-ratio: 1; }
+      .feed.songs.list .item { grid-template-columns: 72px minmax(0, 1fr); align-items: center; }
     </style>`;
   }
 }

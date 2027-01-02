@@ -88,6 +88,8 @@ class FeedItem:
     percent: int = 0
     # Where YouTube resumes it, in seconds; None without progress.
     start: int | None = None
+    # YouTube's own music mark on the tile. A fresh upload can lack it.
+    music: bool = False
 
     @property
     def url(self) -> str:
@@ -216,7 +218,7 @@ def fetch_feed(cookies: str, limit: int) -> tuple[list[FeedItem], str, int]:
 
 
 def fetch_feed_page(
-    cookies: str, limit: int, token: str | None = None
+    cookies: str, limit: int, token: str | None = None, chip: str | None = None
 ) -> tuple[list[FeedItem], str, int, str | None]:
     """Read the home feed from its start, or from token for more tiles.
 
@@ -224,7 +226,8 @@ def fetch_feed_page(
     item of the last page read. Returns the items, the cookies as YouTube
     left them, the Shorts left out, and the token of the next page (None at
     the end of the feed). The home page is read either way: its ytcfg signs
-    the continuation call.
+    the continuation call. chip names one of the filters above the home feed,
+    such as Music: its tiles are read in place of the home feed's.
     """
     with _cookie_file(cookies) as path:
         with _Web(path) as web:
@@ -239,7 +242,12 @@ def fetch_feed_page(
                 data = _json_after(html, "var ytInitialData =")
                 if data is None:
                     raise YouTubeError("home page has no data")
-                shorts = _collect_feed(data, items, tokens)
+                if chip is None:
+                    shorts = _collect_feed(data, items, tokens)
+                elif chip_token := _chip_token(data, chip):
+                    tokens.append(chip_token)
+                else:
+                    raise YouTubeError(f"home page has no {chip} filter")
                 pages = _FEED_PAGES - 1
             else:
                 tokens.append(token)
@@ -659,6 +667,23 @@ def _collect_feed(node: Any, items: list[FeedItem], tokens: list[str]) -> int:
     return sum(_collect_feed(child, items, tokens) for child in node.values())
 
 
+def _chip_token(node: Any, name: str) -> str | None:
+    """Return the token that reads the home feed through the filter named so."""
+    if isinstance(node, list):
+        return next((t for c in node if (t := _chip_token(c, name))), None)
+    if not isinstance(node, dict):
+        return None
+    if (chip := node.get("chipCloudChipRenderer")) is not None:
+        if _text(chip.get("text")) != name:
+            return None
+        return (
+            (chip.get("navigationEndpoint") or {})
+            .get("continuationCommand", {})
+            .get("token")
+        )
+    return next((t for c in node.values() if (t := _chip_token(c, name))), None)
+
+
 def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
     """Return the feed item for a home page tile, None for ads and unknowns."""
     watch = (
@@ -700,7 +725,7 @@ def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
     video_id = watch.get("videoId") or ""
     if kind != "LOCKUP_CONTENT_TYPE_VIDEO" or not _VIDEO_ID_RE.match(video_id):
         return None
-    duration, live, percent = None, False, 0
+    duration, live, percent, music = None, False, 0, False
     for overlay in (
         lockup.get("contentImage", {}).get("thumbnailViewModel", {}).get("overlays", [])
     ):
@@ -711,6 +736,10 @@ def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
         percent = int(bar.get("startPercent") or percent)
         for entry in bottom.get("badges", []):
             badge = entry.get("thumbnailBadgeViewModel", {})
+            music = music or any(
+                (source.get("clientResource") or {}).get("imageName") == "MUSIC"
+                for source in (badge.get("icon") or {}).get("sources", [])
+            )
             text = badge.get("text") or ""
             if "LIVE" in (badge.get("badgeStyle") or "") or text.upper() == "LIVE":
                 live = True
@@ -728,6 +757,7 @@ def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
         details=_details(parts[1:]),
         percent=percent,
         start=_start(watch),
+        music=music,
     )
 
 
