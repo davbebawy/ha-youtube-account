@@ -39,7 +39,7 @@
  *     media_player.youtube_on_tv: { name: Apple TV, open: { ... }, app: media_player.mutube }
  *   (per player) volume: number.x   # volume slider while in use: a number, or a media_player
  *     or { entity: media_player.x, action: script.y, step: 2 }: the script gets level, 0-100;
- *     default for a wall panel: number.<panel>_volume; volume: false shows none
+ *     default for a wall panel, also as a music player: number.<panel>_volume; volume: false shows none
  *   (per player) more: [card, ...]  # cards under More controls, shown for this player only
  *   music: false                 # no Music tab (default: one when Music Assistant has a player)
  *   exclude: [media_player.x]    # with no players list: players to leave out
@@ -544,25 +544,38 @@ class YouTubeFeedCard extends HTMLElement {
     return ["unavailable", "unknown"].includes(this._state(player.entity)?.state);
   }
 
+  // The volume of the kiosk a music player runs on. Its own level is only a share of
+  // that one and stays at 100. Home Assistant may have put a number behind the player's id.
+  _kioskVolume(entity) {
+    const name = entity.replace(/^media_player\./, "");
+    return [name, name.replace(/_\d+$/, "")].map((n) => `number.${n}_volume`).find((id) => this._state(id));
+  }
+
   // How a player's volume is read and set, null when it has none or is not there.
   // A wall panel's is the kiosk's own number; the option volume names another.
   _volume(player) {
     let opt = player.volume;
+    let muter; // a kiosk's music player keeps its own mute beside the device's volume
     if (opt === undefined && this._isPanel(player)) opt = player.entity.replace(/^media_player\.(.+)_youtube$/, "number.$1_volume");
-    if (opt === undefined && this._isMusic(player)) opt = player.entity;
+    if (opt === undefined && this._isMusic(player)) {
+      opt = this._kioskVolume(player.entity) || player.entity;
+      muter = player.entity;
+    }
     if (!opt) return null;
     const { entity, action, step } = typeof opt === "string" ? { entity: opt } : opt;
     const s = this._state(entity);
     if (!s || ["unavailable", "unknown"].includes(s.state)) return null;
     const a = s.attributes || {};
+    if (entity.startsWith("media_player.")) muter = entity;
+    const mute = muter && this._can(muter, FEATURE.mute) && ((on) => ["media_player", "volume_mute", { entity_id: muter, is_volume_muted: on }]);
+    const muted = !!(mute && this._state(muter)?.attributes?.is_volume_muted);
     if (!entity.startsWith("media_player.")) {
       const value = parseFloat(s.state);
       if (isNaN(value)) return null;
-      return { value, min: a.min ?? 0, max: a.max ?? 100, step: step || a.step || 1, call: (v) => [...(action || `${entity.split(".")[0]}.set_value`).split("."), action ? { level: v } : { entity_id: entity, value: v }] };
+      return { value, min: a.min ?? 0, max: a.max ?? 100, step: step || a.step || 1, mute, muted, call: (v) => [...(action || `${entity.split(".")[0]}.set_value`).split("."), action ? { level: v } : { entity_id: entity, value: v }] };
     }
     if (a.volume_level == null) return null;
-    const mute = this._can(entity, FEATURE.mute) && ((on) => ["media_player", "volume_mute", { entity_id: entity, is_volume_muted: on }]);
-    return { value: Math.round(a.volume_level * 100), min: 0, max: 100, step: step || 1, mute, muted: !!a.is_volume_muted, call: (v) => (action ? [...action.split("."), { level: v }] : ["media_player", "volume_set", { entity_id: entity, volume_level: v / 100 }]) };
+    return { value: Math.round(a.volume_level * 100), min: 0, max: 100, step: step || 1, mute, muted, call: (v) => (action ? [...action.split("."), { level: v }] : ["media_player", "volume_set", { entity_id: entity, volume_level: v / 100 }]) };
   }
 
   // The slider of one player, alone or in a group; only while a video is open there.
@@ -2343,7 +2356,9 @@ class YouTubeFeedCard extends HTMLElement {
     const a = s?.attributes || {};
     if (this._offline(p)) return '<div class="hint">This player is not reachable. Pick another one above.</div>';
     if (!this._inUse(p)) return '<div class="muted">Nothing playing. Pick some music.</div>';
-    const art = a.entity_picture ? this._hass.hassUrl?.(a.entity_picture) ?? a.entity_picture : "";
+    // The local link first: the other one can be plain http, which an iPhone does not load on an https page.
+    const pic = a.entity_picture_local || a.entity_picture;
+    const art = pic ? this._hass.hassUrl?.(pic) ?? pic : "";
     const next = this._upNext?.key === this._songKey(p) && this._upNext.text;
     return `<div class="np-video"><div class="np-art">${art ? `<img src="${esc(art)}" alt="">` : ICON.speaker}</div>
         <div class="np-meta"><div class="name">${esc(a.media_title || "Music")}</div><div class="muted">${esc([a.media_artist, a.media_album_name].filter(Boolean).join(" - "))}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>

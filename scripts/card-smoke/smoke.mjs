@@ -1042,6 +1042,26 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
   // Synced by hand: the group shows, one volume each.
   c6.hass = music({}, [M, N]);
   assert.equal(root6.querySelector(".dev-pill span").textContent, "Living Room + Kitchen");
+  // On a kiosk the slider is the device's volume, not the player's share of it, and
+  // the picture comes by the local link: the other one is http.
+  const onKiosk = music();
+  const kiosk = `number.${M.slice(13)}_volume`;
+  onKiosk.states[M].attributes = { ...onKiosk.states[M].attributes, volume_level: 1, entity_picture: "http://box:8095/imageproxy/x", entity_picture_local: "/api/media_player_proxy/x" };
+  onKiosk.states[M].last_updated = "kiosk";
+  onKiosk.states[kiosk] = st("26.0", { min: 0, max: 100, step: 1 });
+  c6.hass = onKiosk;
+  const live = root6.querySelector(".live-np");
+  assert.equal(live.querySelector(".np-art img")?.getAttribute("src"), "/api/media_player_proxy/x");
+  assert.equal(live.querySelector(".vol input").value, "26");
+  // It still mutes by the player's own mute, and shows it.
+  onKiosk.states[M].attributes.is_volume_muted = true;
+  c6.hass = { ...onKiosk, states: { ...onKiosk.states, [M]: { ...onKiosk.states[M], last_updated: "muted" } } };
+  assert.equal(live.querySelector(".mute").getAttribute("aria-pressed"), "true");
+  calls.length = 0;
+  click(live.querySelector(".mute"));
+  await settle();
+  assert.deepEqual(calls, [["media_player", "volume_mute", { entity_id: M, is_volume_muted: false }]]);
+  assert.equal(c6._kioskVolume(`${M}_2`), kiosk, "a player with a number behind its id lost its kiosk");
   tab("youtube");
   c6._config.player_options = {};
 }
