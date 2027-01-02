@@ -6,6 +6,13 @@ import { Window } from "happy-dom";
 import { readFileSync } from "fs";
 import assert from "node:assert/strict";
 
+// A failed assert.equal on an element prints the whole page and runs out of memory: say only the message.
+const equal = assert.equal;
+assert.equal = (a, b, msg) => {
+  if (a !== b && [a, b].some((x) => x?.nodeType)) assert.fail(msg || "not the same element");
+  equal(a, b, msg);
+};
+
 const w = new Window({ width: 1200 });
 for (const k of ["document", "customElements", "HTMLElement", "navigator", "localStorage"]) {
   Object.defineProperty(globalThis, k, { value: w[k], configurable: true, writable: true });
@@ -684,10 +691,10 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
   await wait(100);
   fire(slider(K), "pointerdown");
   await wait(300);
-  assert.equal(c6._volumeDrag, slider(K), "the second drag lost its hold");
+  assert.equal(c6._slide, slider(K), "the second drag lost its hold");
   window.dispatchEvent(new w.Event("pointerup"));
   await wait(350);
-  assert.equal(c6._volumeDrag, null);
+  assert.equal(c6._slide, null);
   assert.deepEqual([shown(slider(K)), calls], [["30", "30"], []], "a level that was never sent stayed");
   // A failed call goes back to what the player reports.
   volAnswer = async () => { throw new Error("no"); };
@@ -714,6 +721,147 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
   // No level to read: no slider.
   c6.hass = { ...tv, states: { ...tv.states, [P]: st("playing", vid, "tvvol"), "media_player.bar": st("unavailable", {}) } };
   assert.equal(slider(P, np), null, "a slider without a level");
+}
+// Playback buttons: each row its own player, Now playing the picked one.
+{
+  const flags = 2 + 16 + 32 + 4096;
+  const now = new Date().toISOString();
+  const at = (kitchen, tv = "paused", extra = {}, features = flags) => {
+    const h = grouped(null, "idle");
+    return { ...h, callService: async (...a) => { calls.push(a); }, states: { ...h.states,
+      [K]: st(kitchen, { ...vid, friendly_name: "Kitchen", media_position_updated_at: now, supported_features: features }, kitchen),
+      [P]: st(tv, { ...vid, media_title: "Other", friendly_name: "YouTube on TV", media_position_updated_at: now, supported_features: flags }, tv),
+      "number.kitchen_portal_volume": st("22.0", { min: 0, max: 100, step: 1 }),
+      "media_player.bar": st("on", { volume_level: 0.48, is_volume_muted: false, supported_features: 8 }), ...extra } };
+  };
+  const np = root6.querySelector(".live-np");
+  const press = async (act, id, where = np) => { calls.length = 0; click(where.querySelector(`[data-act="${act}"][data-player="${id}"]`)); await settle(); return calls[0]; };
+  const fire = (el, type) => el.dispatchEvent(new w.Event(type, { bubbles: true }));
+  c6._config.player_options = { [P]: { name: "TV", volume: { entity: "media_player.bar", action: "script.bar_level", step: 2 }, more: [{ type: "tv-more" }] } };
+  c6._choice = c6._target = K;
+  c6.hass = at("playing");
+  if (!dlg6.open) click(root6.querySelector('[data-act="devices"]'));
+  assert.deepEqual(await press("playpause", K), ["media_player", "media_pause", { entity_id: K }]);
+  // Another player's row: that one, not the picked one.
+  assert.deepEqual(await press("playpause", P, dlg6), ["media_player", "media_play", { entity_id: P }]);
+  assert.deepEqual(await press("stop", P, dlg6), ["media_player", "media_stop", { entity_id: P }]);
+  assert.equal(c6._target, K, "a row's button picked the player");
+  assert.equal(dlg6.querySelector(`[data-act="playpause"][data-player="${D}"]`), null, "buttons on a player with no video");
+  assert.deepEqual(await press("skip", K), ["media_player", "media_next_track", { entity_id: K }]);
+  assert.deepEqual(await press("previous", K), ["media_player", "media_previous_track", { entity_id: K }]);
+  // Two taps add up, and it never goes below the start.
+  const near = (call, want) => { assert.equal(call[1], "media_seek"); assert.ok(Math.abs(call[2].seek_position - want) <= 1, `seek to ${call[2].seek_position}, not ${want}`); };
+  near(await press("forward", K), 35);
+  near(await press("forward", K), 65);
+  near(await press("back", K), 55);
+  // The seek bar: sent when let go, and the clock does not pull it back.
+  const seek = np.querySelector(".seek");
+  calls.length = 0;
+  fire(seek, "pointerdown");
+  seek.value = "300";
+  fire(seek, "input");
+  c6._tickNp();
+  assert.equal(seek.value, "300", "the clock moved the dragged bar");
+  assert.match(np.querySelector(".np-time").textContent, /^5:00 /);
+  fire(seek, "change");
+  await settle();
+  near(calls[0], 300);
+  assert.equal(np.querySelector(".seek").value, "300");
+  // Reports after a seek: one from before it is waited out, and the jump is no speed.
+  {
+    const E = P;
+    const report = (pos, ago) => { c6._hass = { ...c6._hass, states: { ...c6._hass.states, [E]: st("playing", { ...vid, media_position: pos, media_position_updated_at: new Date(Date.now() - ago).toISOString() }, String(pos)) } }; return c6._anchor(E); };
+    delete c6._np[E];
+    report(110, 3500);
+    c6._seekTo(E, 140);
+    assert.ok(Math.abs(c6._posAt(report(113, 0)) - 140) < 1, "a report from before the seek undid it");
+    const after = report(141, 0);
+    assert.deepEqual([after.rate, Math.round(c6._posAt(after))], [1, 140], "the seek was read as a speed");
+    await settle(); // a report of its own has a time of its own
+    c6._np[E].sought -= 5000; // the wait is over
+    report(300, 0); // a far report counts again
+    assert.ok(Math.abs(c6._posAt(c6._np[E]) - 300) < 1);
+    // A report from before the seek is not taken later either, and gives no speed.
+    await settle();
+    report(300, 0);
+    c6._seekTo(E, 330);
+    report(301, 0);
+    c6._np[E].sought -= 5000; // the wait is over
+    c6._np[E].at -= 5000;
+    assert.ok(Math.abs(c6._posAt(c6._anchor(E)) - 335) < 1, "an old report was taken after the wait");
+    await settle();
+    assert.equal(report(336, 0).rate, 1, "a late report read as a speed");
+    await settle();
+    report(300, 0);
+    // Two seeks that fail go back to where it plays, not to the first one's place.
+    {
+      const was = c6._hass.callService;
+      c6._hass.callService = async () => { throw new Error("no"); };
+      c6._seekTo(E, 330);
+      c6._seekTo(E, 360);
+      await settle();
+      assert.ok(Math.abs(c6._posAt(c6._np[E]) - 300) < 1, "two failed seeks left the first one's place");
+      c6._hass.callService = was;
+    }
+    // A seek that fails goes back.
+    const ok = c6._hass.callService;
+    c6._hass.callService = async () => { throw new Error("no"); };
+    c6._seekTo(E, 30);
+    await settle();
+    assert.ok(Math.abs(c6._posAt(c6._np[E]) - 300) < 1, "a failed seek stayed");
+    c6._hass.callService = ok;
+  }
+  // No seek on a player that cannot, or a video with no length.
+  c6.hass = at("playing", "paused", {}, 16 + 32);
+  c6._renderLive();
+  assert.equal(np.querySelector(".seek") || np.querySelector('[data-act="back"]'), null, "seek on a player that cannot");
+  // Mute: a panel goes to 0 and back, a TV with its own mute uses that.
+  c6.hass = at("playing");
+  assert.deepEqual(await press("mute", K), ["number", "set_value", { entity_id: "number.kitchen_portal_volume", value: 0 }]);
+  assert.equal(np.querySelector(".mute").getAttribute("aria-pressed"), "true");
+  c6.hass = at("playing", "paused", { "number.kitchen_portal_volume": st("0.0", { min: 0, max: 100, step: 1 }) });
+  assert.deepEqual(await press("mute", K), ["number", "set_value", { entity_id: "number.kitchen_portal_volume", value: 22 }]);
+  assert.deepEqual(await press("mute", P, dlg6), ["media_player", "volume_mute", { entity_id: "media_player.bar", is_volume_muted: true }]);
+  // More controls: none for a panel without extra entities; for the TV its cards, only when open.
+  const made = [];
+  w.loadCardHelpers = async () => ({ createCardElement: (cfg) => { const el = document.createElement("div"); el.id = cfg.type; made.push(cfg.type); return el; } });
+  const slot = root6.querySelector(".np-cards");
+  const toggle = () => np.querySelector('[data-act="more-controls"]');
+  assert.equal(toggle(), null, "More controls with nothing in it");
+  c6._choice = c6._target = P;
+  c6._renderLive();
+  await settle();
+  assert.deepEqual([slot.children.length, made], [0, []], "TV cards made while closed");
+  click(toggle());
+  await settle();
+  assert.deepEqual([...slot.children].map((e) => e.id), ["tv-more"]);
+  // A panel with the extra entities gets its own, and not the TV's.
+  c6._choice = c6._target = K;
+  c6.hass = at("playing", "paused", { "select.kitchen_portal_panel_youtube_speed": st("1x", { options: ["1x", "2x"] }), "switch.kitchen_portal_panel_youtube_loop": st("off", {}) });
+  await settle();
+  assert.equal(slot.children.length, 0, "the TV's cards under a panel");
+  const pick = np.querySelector("select");
+  assert.equal(pick.value, "1x");
+  calls.length = 0;
+  pick.value = "2x";
+  fire(pick, "change");
+  await settle();
+  // A failed pick goes back; a focused button keeps the focus through a redraw.
+  const good = c6._hass.callService;
+  c6._hass.callService = async () => { throw new Error("no"); };
+  pick.value = "2x";
+  fire(pick, "change");
+  await settle();
+  assert.equal(pick.value, "1x", "a failed pick stayed");
+  c6._hass.callService = good;
+  np.querySelector('[data-act="playpause"]').focus();
+  c6.hass = { ...c6._hass, states: { ...c6._hass.states, [K]: st("paused", { ...vid, media_title: "New", media_position_updated_at: now }, "p") } };
+  assert.equal(root6.activeElement?.dataset.act, "playpause", "focus lost by a redraw of Now playing");
+  click(np.querySelector('[data-act="switch"]'));
+  await settle();
+  assert.deepEqual(calls, [["select", "select_option", { entity_id: "select.kitchen_portal_panel_youtube_speed", option: "2x" }], ["switch", "toggle", { entity_id: "switch.kitchen_portal_panel_youtube_loop" }]]);
+  click(toggle());
+  assert.equal(np.querySelector("select"), null, "still open after a close");
 }
 // Leaving the page closes the list: it lies above everything.
 window.dispatchEvent(new w.Event("location-changed"));

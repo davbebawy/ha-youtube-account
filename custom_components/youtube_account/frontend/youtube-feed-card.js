@@ -40,6 +40,7 @@
  *   (per player) volume: number.x   # volume slider while in use: a number, or a media_player
  *     or { entity: media_player.x, action: script.y, step: 2 }: the script gets level, 0-100;
  *     default for a wall panel: number.<panel>_volume; volume: false shows none
+ *   (per player) more: [card, ...]  # cards under More controls, shown for this player only
  *   exclude: [media_player.x]    # with no players list: players to leave out
  *   layout: auto                 # auto | list | grid (auto: grid from 520 px)
  *   ios_browser: brave           # optional: "Here" links open in Brave on iPhone/iPad
@@ -66,6 +67,12 @@ const APP_FRONT_MS = 3 * 60 * 1000;
 // A volume set here shows until the player reports it, or this long after the
 // call was answered: a soundbar passes through the levels in between.
 const VOLUME_SETTLE_MS = 3000;
+// How long after a seek a report from before it can still come in.
+const SEEK_SETTLE_MS = 4000;
+// The level for an unmute when the one before it is not known.
+const UNMUTE_LEVEL = 20;
+// Home Assistant's MediaPlayerEntityFeature bits.
+const FEATURE = { seek: 2, mute: 8, previous: 16, next: 32, stop: 4096 };
 // Overlay actions that go to the YouTube account, not the TV: they hold no buttons.
 const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
 // Actions that take their tile off the list, so another slides under the pointer.
@@ -121,6 +128,14 @@ const ICON = {
   laptop: line('<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 20h20"/>'),
   chevron: line('<path d="M6 9l6 6 6-6"/>', 18),
   check: line('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 16),
+  muted: line('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M16 9.5l5 5M21 9.5l-5 5"/>', 20),
+  start: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>',
+  stop: '<svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>',
+  previous: line('<path d="M19 5l-9 7 9 7z"/><path d="M5 5v14"/>'),
+  skip: line('<path d="M5 5l9 7-9 7z"/><path d="M19 5v14"/>'),
+  back: line('<path d="M4.5 12a7.5 7.5 0 1 0 2.4-5.5L4.5 8.7"/><path d="M4.5 4v4.7h4.7"/>', 26),
+  forward: line('<path d="M19.5 12a7.5 7.5 0 1 1-2.4-5.5l2.4 2.2"/><path d="M19.5 4v4.7h-4.7"/>', 26),
   volume: line('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/>', 20),
   close: line('<path d="M6 6l12 12M18 6L6 18"/>'),
   play: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>',
@@ -144,6 +159,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._playPick = this._playPick || 0; // counts plays asked for; only the newest is sent
     this._joining = this._joining || new Set(); // panels asked to join a group, not answered yet
     this._opening = this._opening || new Map(); // player entity to its open of YouTube under way
+    this._levels = this._levels || new Map(); // player entity to its level before a mute
     this._volumes = this._volumes || new Map(); // player entity to the volume set here and not reported yet
     this._toast = null;
     this._confirm = false;
@@ -156,8 +172,8 @@ class YouTubeFeedCard extends HTMLElement {
     this._queue = null; // { id, items } of the target player's queue list
     this._gone = new Set(); // queued, saved or marked watched on this visit: off home at once
     this._removed = new Map(); // video id to whether its removal from Watch Later was answered
-    for (const el of this._npCards || []) el.remove();
-    this._npCards = null; // cards from now_playing_cards, built once: see _mountNpCards
+    for (const el of this._allNpCards()) el.remove();
+    this._npCards = new Map(); // player ("" for all) to its built cards: see _mountNpCards
     this._npGen = (this._npGen || 0) + 1; // a build started for an older config is dropped
     if (!this.shadowRoot) this.attachShadow({ mode: "open" });
     this._shown = this._lastFeedKey = null; // drawn anew with the next state
@@ -182,7 +198,11 @@ class YouTubeFeedCard extends HTMLElement {
     this._syncVolumes();
     if (first) this._maybeRefresh();
     this._syncQueue();
-    for (const el of this._npCards || []) el.hass = hass;
+    for (const el of this._allNpCards()) el.hass = hass;
+  }
+
+  _allNpCards() {
+    return [...(this._npCards?.values() || [])].flat();
   }
 
   connectedCallback() {
@@ -203,7 +223,7 @@ class YouTubeFeedCard extends HTMLElement {
     clearInterval(this._tick);
     this._unsubQueue();
     this._closeDevices();
-    this._endVolumeDrag();
+    this._endSlide();
   }
 
   getCardSize() {
@@ -286,7 +306,8 @@ class YouTubeFeedCard extends HTMLElement {
       return { value, min: a.min ?? 0, max: a.max ?? 100, step: step || a.step || 1, call: (v) => [...(action || `${entity.split(".")[0]}.set_value`).split("."), action ? { level: v } : { entity_id: entity, value: v }] };
     }
     if (a.volume_level == null) return null;
-    return { value: Math.round(a.volume_level * 100), min: 0, max: 100, step: step || 1, call: (v) => (action ? [...action.split("."), { level: v }] : ["media_player", "volume_set", { entity_id: entity, volume_level: v / 100 }]) };
+    const mute = this._can(entity, FEATURE.mute) && ((on) => ["media_player", "volume_mute", { entity_id: entity, is_volume_muted: on }]);
+    return { value: Math.round(a.volume_level * 100), min: 0, max: 100, step: step || 1, mute, muted: !!a.is_volume_muted, call: (v) => (action ? [...action.split("."), { level: v }] : ["media_player", "volume_set", { entity_id: entity, volume_level: v / 100 }]) };
   }
 
   // The slider of one player, alone or in a group; only while a video is open there.
@@ -296,65 +317,76 @@ class YouTubeFeedCard extends HTMLElement {
     const v = this._inUse(player) && this._volume(player);
     if (!v) return "";
     const name = esc(this._playerName(player));
-    return `<label class="vol" title="Volume of ${name}">${ICON.volume}${named ? `<span class="vol-name">${name}</span>` : ""}<input type="range" data-act="volume" data-player="${esc(player.entity)}" min="${v.min}" max="${v.max}" step="${v.step}" aria-label="Volume of ${name}"><span class="vol-val"></span></label>`;
+    return `<div class="vol"><button class="ctl mute" data-act="mute" data-player="${esc(player.entity)}" aria-label="Mute ${name}" aria-pressed="false">${ICON.volume}${ICON.muted}</button>${named ? `<span class="vol-name">${name}</span>` : ""}<input type="range" data-act="volume" data-player="${esc(player.entity)}" min="${v.min}" max="${v.max}" step="${v.step}" aria-label="Volume of ${name}"><span class="vol-val"></span></div>`;
   }
 
   // Sets every slider to its player's volume, except the one being dragged.
   _syncVolumes(root = this.shadowRoot) {
     root?.querySelectorAll(".vol input").forEach((el) => {
-      if (el === this._volumeDrag) return;
+      if (el === this._slide) return;
       const id = el.dataset.player;
       const v = this._volume(this._players().find((p) => p.entity === id) || { entity: id });
       if (!v) return;
       const set = this._volumes.get(id);
       if (set && Math.abs(set.value - v.value) < v.step) this._volumes.delete(id);
-      this._showVolume(el, this._volumes.get(id)?.value ?? v.value);
+      const level = this._volumes.get(id)?.value ?? v.value;
+      this._showSlide(el, level);
+      const mute = el.parentNode.querySelector(".mute");
+      const muted = v.mute ? v.muted : level <= v.min;
+      mute.setAttribute("aria-pressed", String(muted));
+      mute.title = `${muted ? "Unmute" : "Mute"} ${this._playerName(this._players().find((p) => p.entity === id) || { entity: id })}`;
     });
   }
 
-  _showVolume(el, value) {
+  // Shows a value on a slider, with its text: a volume's number, or the clock for the seek bar.
+  _showSlide(el, value) {
     if (Number(el.value) !== value) el.value = String(value);
     el.style.setProperty("--fill", `${(100 * (value - el.min)) / (el.max - el.min || 1)}%`);
-    el.parentNode.querySelector(".vol-val").textContent = String(Math.round(value));
+    if (!el.matches(".seek")) {
+      el.parentNode.querySelector(".vol-val").textContent = String(Math.round(value));
+    } else if (el === this._slide) {
+      el.closest(".panel").querySelector(".np-time").textContent = `${clock(value)} / ${clock(el.max)}`;
+    }
   }
 
   // A drag holds off redraws of its part (_part) until it ends. A slider let go
   // where it started sends no change event, so the pointer's end counts too; it
   // waits for a change event that comes after it.
-  _startVolumeDrag(el) {
-    clearTimeout(this._volumeTimer); // grabbed again right after it was let go
-    this._showVolume(el, Number(el.value));
-    if (this._volumeDrag === el) return;
-    this._endVolumeDrag();
-    this._volumeDrag = el;
-    this._volumeUp = () => {
-      clearTimeout(this._volumeTimer);
-      this._volumeTimer = setTimeout(() => {
-        this._endVolumeDrag();
+  _startSlide(el) {
+    clearTimeout(this._slideTimer); // grabbed again right after it was let go
+    this._showSlide(el, Number(el.value));
+    if (this._slide === el) return;
+    this._endSlide();
+    this._slide = el;
+    this._slideVideo = this._state(el.dataset.player)?.attributes?.media_content_id;
+    this._slideUp = () => {
+      clearTimeout(this._slideTimer);
+      this._slideTimer = setTimeout(() => {
+        this._endSlide();
         this._renderLive();
-        this._syncVolumes(); // nothing was sent: back to the real level
+        this._syncVolumes(); // nothing was sent: back to what is real
+        this._tickNp();
       }, 300);
     };
-    window.addEventListener("pointerup", this._volumeUp);
-    window.addEventListener("pointercancel", this._volumeUp);
+    window.addEventListener("pointerup", this._slideUp);
+    window.addEventListener("pointercancel", this._slideUp);
   }
 
-  _endVolumeDrag() {
-    clearTimeout(this._volumeTimer);
-    window.removeEventListener("pointerup", this._volumeUp);
-    window.removeEventListener("pointercancel", this._volumeUp);
-    this._volumeDrag = null;
+  _endSlide() {
+    clearTimeout(this._slideTimer);
+    window.removeEventListener("pointerup", this._slideUp);
+    window.removeEventListener("pointercancel", this._slideUp);
+    this._slide = null;
   }
 
   // Sent when the slider is let go. It holds no buttons, and of several calls to
   // one player only the newest counts: a newer one ends the soundbar's older run.
-  async _setVolume(el) {
-    const id = el.dataset.player;
+  async _setVolume(id, value) {
     const player = this._players().find((p) => p.entity === id) || { entity: id };
-    const value = Number(el.value);
     const v = this._volume(player);
-    this._endVolumeDrag();
+    this._endSlide();
     if (!v) return this._renderLive();
+    if (value > v.min) this._keepLevel(id, value);
     const set = { value };
     this._volumes.set(id, set);
     this._renderLive();
@@ -371,6 +403,101 @@ class YouTubeFeedCard extends HTMLElement {
       if (this._volumes.get(id) === set) this._showToast(err.message || `Volume not set on ${this._playerName(player)}`, true);
       drop();
     }
+  }
+
+  // Mutes one player, by its own mute where it has one, else by level 0. The level
+  // to go back to is kept in this browser.
+  _toggleMute(id) {
+    const v = this._volume(this._players().find((p) => p.entity === id) || { entity: id });
+    if (!v) return;
+    if (v.mute) return this._call(...v.mute(!v.muted), null, null);
+    const level = this._volumes.get(id)?.value ?? v.value;
+    if (level > v.min) {
+      this._keepLevel(id, level);
+      return this._setVolume(id, v.min);
+    }
+    return this._setVolume(id, this._levels.get(id) || Number(this._load(`level:${id}`)) || UNMUTE_LEVEL);
+  }
+
+  _keepLevel(id, level) {
+    this._levels.set(id, level);
+    this._save(`level:${id}`, level);
+  }
+
+  // Whether a player takes a command; one that does not say is taken to.
+  _can(entity, feature) {
+    const has = this._state(entity)?.attributes?.supported_features;
+    return has === undefined || Math.floor(has / feature) % 2 === 1;
+  }
+
+  _playButton(p, size = "") {
+    const playing = this._state(p.entity)?.state !== "paused";
+    const who = this._group(p).length > 1 ? "all in sync" : esc(this._playerName(p));
+    return `<button class="ctl ${size}" data-act="playpause" data-player="${esc(p.entity)}" aria-label="${playing ? "Pause" : "Play"} ${who}">${playing ? ICON.pause : ICON.start}</button>`;
+  }
+
+  // The second line of a player in use, in the list: its volume, play or pause, and stop.
+  _rowControls(o) {
+    if (!this._inUse(o)) return "";
+    const stop = this._can(o.entity, FEATURE.stop)
+      ? `<button class="ctl" data-act="stop" data-player="${esc(o.entity)}" aria-label="Close the video on ${esc(this._playerName(o))}">${ICON.stop}</button>` : "";
+    return `<div class="dev-ctl">${this._volumeRow(o) || '<span class="vol"></span>'}${this._playButton(o)}${stop}</div>`;
+  }
+
+  // The buttons under the picked player's video. In a group they move all its screens.
+  _transport(p) {
+    const button = (act, icon, label, on, text = "") =>
+      on ? `<button class="ctl" data-act="${act}" data-player="${esc(p.entity)}" aria-label="${label}">${icon}${text}</button>` : "";
+    const seek = this._seekable(p);
+    return `<div class="transport">${button("previous", ICON.previous, "Previous video", this._can(p.entity, FEATURE.previous))}${button("back", ICON.back, "Back 10 seconds", seek, "<small>10</small>")}${this._playButton(p, "big")}${button("forward", ICON.forward, "Forward 30 seconds", seek, "<small>30</small>")}${button("skip", ICON.skip, "Next video", this._can(p.entity, FEATURE.next))}</div>`;
+  }
+
+  _seekable(p) {
+    return this._state(p.entity)?.attributes?.media_duration > 0 && this._can(p.entity, FEATURE.seek);
+  }
+
+  // Goes to a second. The clock goes there at once, so a second tap counts from it.
+  _seekTo(entity, seconds) {
+    const n = this._anchor(entity);
+    if (!n) return;
+    const pos = Math.max(0, n.dur ? Math.min(seconds, n.dur) : seconds);
+    const sought = Date.now();
+    // before: where it really plays, for a seek that fails, also after others that wait.
+    const mine = { ...n, pos, at: sought, sought, before: n.before || n };
+    this._np[entity] = mine;
+    this._tickNp();
+    this._call("media_player", "media_seek", { entity_id: entity, seek_position: Math.round(pos) }, null, null).then((ok) => {
+      const now = this._np[entity];
+      if (!now?.before) return; // a report came meanwhile
+      if (ok) now.before = now.sought === sought ? null : mine;
+      else if (now.sought === sought) {
+        this._np[entity] = now.before;
+        this._tickNp();
+      }
+    });
+  }
+
+  // What a wall panel offers besides: the panel-youtube plugin's selects and
+  // switches, when its extra entities are on. In a group the leader's count.
+  _panelControls(p) {
+    const lead = this._group(p)[0] || p;
+    if (!this._isPanel(lead)) return [];
+    const unit = lead.entity.replace(/^media_player\.(.+)_youtube$/, "$1_panel_youtube_");
+    return [["select", "speed", "Speed"], ["select", "quality", "Quality"], ["select", "sleep_timer", "Sleep timer"], ["switch", "loop", "Loop"]]
+      .map(([domain, key, label]) => ({ id: `${domain}.${unit}${key}`, domain, label }))
+      .filter(({ id }) => this._state(id) && !["unavailable", "unknown"].includes(this._state(id).state));
+  }
+
+  // Controls only some players have, folded away: player option more (cards), and a panel's own.
+  _moreControls(p) {
+    const own = this._panelControls(p);
+    if (!own.length && !p.more?.length) return "";
+    const rows = own.map(({ id, domain, label }) => {
+      const s = this._state(id);
+      if (domain === "switch") return `<button class="act" data-act="switch" data-id="${esc(id)}" aria-pressed="${s.state === "on"}">${label}: ${s.state === "on" ? "on" : "off"}</button>`;
+      return `<label class="pick">${label}<select data-select="${esc(id)}">${(s.attributes.options || []).map((o) => `<option ${o === s.state ? "selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
+    }).join("");
+    return `<button class="dev-off more-toggle" data-act="more-controls" aria-expanded="${!!this._moreOpen}">More controls ${ICON.chevron}</button>${this._moreOpen && rows ? `<div class="picks">${rows}</div>` : ""}`;
   }
 
   // A video is open there, playing or paused.
@@ -437,7 +564,7 @@ class YouTubeFeedCard extends HTMLElement {
       }
     }
     const here = o.entity === p.entity;
-    return `<div class="dev ${here ? "here" : ""} ${at >= 0 ? "synced" : ""}"><button class="dev-pick" data-act="target" ${id} ${here ? 'aria-current="true"' : ""}>${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${name}</span><span class="dev-note">${esc(note)}</span></span></button>${acts}${this._volumeRow(o)}</div>`;
+    return `<div class="dev ${here ? "here" : ""} ${at >= 0 ? "synced" : ""}"><button class="dev-pick" data-act="target" ${id} ${here ? 'aria-current="true"' : ""}>${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${name}</span><span class="dev-note">${esc(note)}</span></span></button>${acts}${this._rowControls(o)}</div>`;
   }
 
   _dialog() {
@@ -598,7 +725,7 @@ class YouTubeFeedCard extends HTMLElement {
   _liveKey() {
     // A volume that comes or goes adds or drops its slider; a new level does not count.
     const players = this._players();
-    return `${this._keyOf([this._sessionId(), ...players.map((p) => p.entity)])}#${players.map((p) => (this._volume(p) ? 1 : 0)).join("")}`;
+    return `${this._keyOf([this._sessionId(), ...players.map((p) => p.entity)])}#${players.map((p) => (this._volume(p) ? 1 : 0)).join("")}#${this._keyOf(this._panelControls(this._targetPlayer() || {}).map((c) => c.id))}`;
   }
 
   _isGrid() {
@@ -984,6 +1111,34 @@ class YouTubeFeedCard extends HTMLElement {
     const item = items.find((i) => i.id === id);
     const player = this._players().find((p) => p.entity === el.dataset.player);
     switch (act) {
+      case "playpause": {
+        const on = this._state(el.dataset.player)?.state !== "paused";
+        this._call("media_player", on ? "media_pause" : "media_play", { entity_id: el.dataset.player }, null, null);
+        break;
+      }
+      case "previous":
+      case "skip":
+        this._call("media_player", act === "skip" ? "media_next_track" : "media_previous_track", { entity_id: el.dataset.player }, null, null);
+        break;
+      case "back":
+      case "forward": {
+        const n = this._anchor(el.dataset.player);
+        if (n) this._seekTo(el.dataset.player, this._posAt(n) + (act === "back" ? -10 : 30));
+        break;
+      }
+      case "stop":
+        this._call("media_player", "media_stop", { entity_id: el.dataset.player }, `Closed on ${this._playerName(player || { entity: el.dataset.player })}`, null);
+        break;
+      case "mute":
+        this._toggleMute(el.dataset.player);
+        break;
+      case "more-controls":
+        this._moreOpen = !this._moreOpen;
+        this._renderLive();
+        break;
+      case "switch":
+        this._call("switch", "toggle", { entity_id: id }, null, null);
+        break;
       case "devices":
         this._openDevices();
         break;
@@ -1303,15 +1458,30 @@ class YouTubeFeedCard extends HTMLElement {
     const card = root.querySelector("ha-card");
     card.addEventListener("click", (ev) => this._onClick(ev));
     card.addEventListener("pointerdown", (ev) => {
-      if (ev.target.matches?.(".vol input")) this._startVolumeDrag(ev.target);
+      if (ev.target.matches?.(".vol input, .seek")) this._startSlide(ev.target);
       else this._dragStart(ev);
     });
     card.addEventListener("input", (ev) => {
       if (this._settings && ev.target.matches?.(".settings input")) this._settings.value = ev.target.value;
-      if (ev.target.matches?.(".vol input")) this._startVolumeDrag(ev.target);
+      if (ev.target.matches?.(".vol input, .seek")) this._startSlide(ev.target);
     });
     card.addEventListener("change", (ev) => {
-      if (ev.target.matches?.(".vol input")) this._setVolume(ev.target);
+      const el = ev.target;
+      if (el.matches?.(".vol input")) this._setVolume(el.dataset.player, Number(el.value));
+      if (el.matches?.(".seek")) {
+        // Another video began under the finger: its place is not this one's.
+        const same = !this._slide || this._slideVideo === this._state(el.dataset.player)?.attributes?.media_content_id;
+        this._endSlide();
+        if (same) this._seekTo(el.dataset.player, Number(el.value));
+        this._renderLive();
+        this._tickNp();
+      }
+      if (el.matches?.("[data-select]")) this._pickOption(el);
+    });
+    // A part with an open select waits to redraw until it is left.
+    card.addEventListener("focusout", (ev) => {
+      // Not at once: a click that left it must still find its button.
+      if (ev.target.matches?.("[data-select]")) setTimeout(() => this._renderLive(), 300);
     });
     // With a mouse, a video's actions show while the pointer is on it.
     // After a click that took a tile away, only once the pointer moves again.
@@ -1343,11 +1513,22 @@ class YouTubeFeedCard extends HTMLElement {
     this._renderToast();
   }
 
-  // Sets one part of the frame when its HTML differs from what it shows.
+  async _pickOption(el) {
+    const id = el.dataset.select;
+    el.blur(); // else Now playing would wait for it
+    const ok = await this._call("select", "select_option", { entity_id: id, option: el.value }, null, null);
+    if (!ok) el.value = this._state(id)?.state;
+  }
+
+  // Sets one part of the frame when its HTML differs from what it shows. The
+  // focused button keeps the focus (the list of players sees to its own).
   _part(sel, html) {
     const el = this.shadowRoot.querySelector(sel);
     if (!el || el._html === html) return;
-    if (this._volumeDrag && el.contains(this._volumeDrag)) return; // drawn when the drag ends
+    if (this._slide && el.contains(this._slide)) return; // drawn when the drag ends
+    const active = this.shadowRoot.activeElement;
+    const had = active && el.contains(active) ? active.dataset : null;
+    if (had?.select) return; // drawn when the select is left
     const top = el.querySelector(".queue")?.scrollTop;
     el.innerHTML = html;
     el._html = html;
@@ -1356,6 +1537,9 @@ class YouTubeFeedCard extends HTMLElement {
       if (queue) queue.scrollTop = top;
     }
     this._syncVolumes(el);
+    if (!had?.act) return;
+    [...el.querySelectorAll(`[data-act="${had.act}"]`)]
+      .find((b) => b.dataset.player === had.player && b.dataset.id === had.id)?.focus({ preventScroll: true });
   }
 
   // Brings the feed to its new rows. A row that did not change keeps its element
@@ -1416,39 +1600,54 @@ class YouTubeFeedCard extends HTMLElement {
     return document.scrollingElement;
   }
 
-  // Cards under Now playing (config now_playing_cards: a list of card configs, such
-  // as the dashboard's own player controls), made once with Home Assistant's card
-  // helpers and moved into each new layout, so a full redraw keeps them and their state.
+  // Cards under Now playing: now_playing_cards for every player, and while More
+  // controls is open the picked player's own (player option more). Made once with
+  // Home Assistant's card helpers and moved into each new layout, so a redraw keeps
+  // them and their state.
   async _mountNpCards() {
-    const list = this._config.now_playing_cards;
-    if (!Array.isArray(list) || !list.length) return;
-    if (!this._npCards) {
+    const player = this._targetPlayer();
+    const lists = [["", this._config.now_playing_cards], [player?.entity, this._moreOpen && player?.more]]
+      .filter(([, list]) => Array.isArray(list) && list.length);
+    if (lists.some(([key]) => !this._npCards.has(key))) {
       if (this._npBuilding === this._npGen) return;
       const gen = (this._npBuilding = this._npGen);
-      const helpers = await window.loadCardHelpers?.();
+      let helpers;
+      try {
+        helpers = await window.loadCardHelpers?.();
+      } catch (err) {
+        console.warn("youtube-feed-card: no card helpers", err); // the next render tries again
+      }
       if (gen !== this._npGen) return; // setConfig ran meanwhile; the next render builds the new list
       this._npBuilding = null;
       if (!helpers) return;
-      this._npCards = list.map((c, i) => this._npCard(helpers, c, i));
+      for (const [key, list] of lists) {
+        if (this._npCards.has(key)) continue;
+        const made = [];
+        this._npCards.set(key, made);
+        list.forEach((c, i) => { made[i] = this._npCard(helpers, c, i, made); });
+      }
+      return this._mountNpCards(); // the player may have changed meanwhile
     }
     const slot = this.shadowRoot?.querySelector(".np-cards");
     if (!slot) return;
-    for (const el of this._npCards) {
+    const want = lists.flatMap(([key]) => this._npCards.get(key));
+    for (const el of [...slot.children]) if (!want.includes(el)) el.remove();
+    want.forEach((el, i) => {
       el.hass = this._hass;
-      if (el.parentNode !== slot) slot.appendChild(el);
-    }
+      if (slot.children[i] !== el) slot.insertBefore(el, slot.children[i] || null);
+    });
   }
 
   // One card under Now playing. A custom card whose code loads after the card was
   // made asks for a rebuild (ll-rebuild), as stack cards handle it: make it again.
-  _npCard(helpers, cfg, i) {
+  _npCard(helpers, cfg, i, made) {
     const el = helpers.createCardElement(cfg);
     el.addEventListener("ll-rebuild", (ev) => {
       ev.stopPropagation();
-      if (!this._npCards || this._npCards[i] !== el) return;
-      const next = this._npCard(helpers, cfg, i);
+      if (made[i] !== el) return;
+      const next = this._npCard(helpers, cfg, i, made);
       next.hass = this._hass;
-      this._npCards[i] = next;
+      made[i] = next;
       if (el.parentNode) el.replaceWith(next);
     }, { once: true });
     return el;
@@ -1486,6 +1685,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._titles(root);
     this._applyBusy();
     this._syncQueue();
+    this._mountNpCards();
   }
 
   _liveParts() {
@@ -1689,11 +1889,12 @@ class YouTubeFeedCard extends HTMLElement {
     } else {
       body = `<div class="np-video"><img src="https://i.ytimg.com/vi/${encodeURIComponent(a.media_content_id)}/mqdefault.jpg" alt="">
           <div class="np-meta"><div class="name">${esc(a.media_title || a.media_content_id)}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>
-        <div class="bar"><span class="np-fill"></span><span></span></div>
+        ${this._seekable(p) ? `<input class="seek" type="range" data-act="seek" data-player="${esc(p.entity)}" min="0" max="${Math.round(a.media_duration)}" step="1" aria-label="Place in the video">` : ""}
+        ${this._transport(p)}
         ${this._npVolumes(p)}
         <div class="acts wrap">${this._laterButton(a.media_content_id)}<a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>`;
     }
-    return `<div class="panel" ${this._inUse(p) ? `data-np="${esc(p.entity)}"` : ""}>${this._devicePill(p)}${body}</div>`;
+    return `<div class="panel" ${this._inUse(p) ? `data-np="${esc(p.entity)}"` : ""}>${this._devicePill(p)}${body}${this._moreControls(p)}</div>`;
   }
 
   // The picked player's volume; in a group one slider for each member, by name.
@@ -1718,18 +1919,27 @@ class YouTubeFeedCard extends HTMLElement {
     const old = this._np[entity];
     if (old && old.key === key && old.reportAt === at) return old;
     const same = old && old.key === key;
+    // Right after a seek a report far from its place is from before it: passed over,
+    // and the next one counts.
+    const sought = old?.sought && old.vid === a.media_content_id;
+    const settling = sought && Date.now() - old.sought < SEEK_SETTLE_MS;
+    if (settling && Math.abs(pos - this._posAt(old)) >= 5) {
+      return (this._np[entity] = { ...old, key, playing, pos: this._posAt(old), at: Date.now(), reportAt: at });
+    }
+    const keep = { sought: settling ? old.sought : 0, before: null };
     const report = { reportAt: at, reportPos: pos, dur: a.media_duration };
     const given = Number(a.speed ?? a.playback_speed) || 0;
     if (same && (!given || given === old.rate) && Math.abs(pos - this._posAt(old, at)) < 1.5) {
-      return (this._np[entity] = { ...old, ...report });
+      return (this._np[entity] = { ...old, ...report, ...keep });
     }
     let rate = given;
-    if (!rate && same && playing && at - old.reportAt >= 3000) {
+    // A seek between two reports is no speed.
+    if (!rate && same && !sought && playing && at - old.reportAt >= 3000) {
       const r = (pos - old.reportPos) / ((at - old.reportAt) / 1000);
       if (r >= 0.2 && r <= 4.5) rate = Math.round(r * 4) / 4;
     }
     if (!rate) rate = old && old.vid === a.media_content_id ? old.rate : 1;
-    return (this._np[entity] = { key, vid: a.media_content_id, pos, at, rate, playing, ...report });
+    return (this._np[entity] = { key, vid: a.media_content_id, pos, at, rate, playing, ...report, ...keep });
   }
 
   _posAt(n, t = Date.now()) {
@@ -1743,7 +1953,9 @@ class YouTubeFeedCard extends HTMLElement {
     const n = this._anchor(panel.dataset.np);
     if (!n) return;
     const pos = this._posAt(n);
-    panel.querySelector(".np-fill").style.width = `${n.dur ? Math.min(100, (pos / n.dur) * 100).toFixed(2) : 0}%`;
+    const seek = panel.querySelector(".seek");
+    if (seek && seek === this._slide) return; // the dragged place shows
+    if (seek) this._showSlide(seek, Math.round(pos));
     panel.querySelector(".np-time").textContent = `${clock(pos)} / ${clock(n.dur)}${n.rate !== 1 ? `  ${n.rate}x` : ""}`;
     const here = panel.querySelector(".np-here");
     if (here) here.href = this._hereUrl(`https://www.youtube.com/watch?v=${encodeURIComponent(n.vid)}&t=${Math.floor(pos)}s`);
@@ -1788,15 +2000,28 @@ class YouTubeFeedCard extends HTMLElement {
       .dev-list h3 { margin: 0; padding: 14px 8px 4px; font-size: 13px; font-weight: 600; color: var(--yt-muted); }
       .dev-list h3:first-child { padding-top: 4px; }
       .vol { display: flex; align-items: center; gap: 10px; min-height: 44px; }
-      .vol svg { flex: none; color: var(--yt-muted); }
-      .vol input { flex: 1; min-width: 0; height: 44px; margin: 0; -webkit-appearance: none; appearance: none; background: linear-gradient(to right, var(--yt-accent) var(--fill, 0%), var(--divider-color, #3a3a3a) var(--fill, 0%)) center / 100% 6px no-repeat; cursor: pointer; touch-action: pan-y; }
-      .vol input::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
-      .vol input::-moz-range-track { background: none; }
-      .vol input::-moz-range-thumb { width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
-      .vol input:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: -8px; border-radius: 12px; }
+      .ctl { position: relative; flex: none; display: flex; align-items: center; justify-content: center; width: 44px; height: 44px; padding: 0; border: 0; border-radius: 22px; background: none; color: var(--primary-text-color); cursor: pointer; }
+      .ctl small { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 8px; font-weight: 700; }
+      .ctl.big { width: 48px; height: 48px; border-radius: 24px; background: var(--yt-accent); color: var(--text-primary-color, #fff); }
+      .ctl:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: 2px; }
+      .transport { display: flex; align-items: center; justify-content: space-between; max-width: 320px; width: 100%; margin: 0 auto; }
+      .mute { margin: 0 -8px 0 -12px; color: var(--yt-muted); }
+      .mute[aria-pressed="false"] svg:last-child, .mute[aria-pressed="true"] svg:first-child { display: none; }
+      .mute[aria-pressed="true"] { color: var(--warning-color, #f59e0b); }
+      .more-toggle { margin: 0; }
+      .picks { display: flex; flex-wrap: wrap; gap: 8px; }
+      .pick { flex: 1 1 120px; display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--yt-muted); }
+      .pick select { min-height: 44px; padding: 0 10px; border: 0; border-radius: 12px; background: var(--card-background-color, #1f1f1f); color: var(--primary-text-color); font: inherit; font-size: 14px; }
+      .vol input, .seek { flex: 1; min-width: 0; height: 44px; margin: 0; -webkit-appearance: none; appearance: none; background: linear-gradient(to right, var(--yt-accent) var(--fill, 0%), var(--divider-color, #3a3a3a) var(--fill, 0%)) center / 100% 6px no-repeat; cursor: pointer; touch-action: pan-y; }
+      .seek { flex: none; width: 100%; height: 28px; margin: -6px 0; }
+      .vol input::-webkit-slider-thumb, .seek::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
+      .vol input::-moz-range-track, .seek::-moz-range-track { background: none; }
+      .vol input::-moz-range-thumb, .seek::-moz-range-thumb { width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
+      .vol input:focus-visible, .seek:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: -8px; border-radius: 12px; }
       .vol-name { flex: none; width: 30%; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .vol-val { flex: none; min-width: 26px; text-align: right; font-size: 13px; color: var(--yt-muted); font-variant-numeric: tabular-nums; }
-      .dev .vol { flex: 0 0 100%; box-sizing: border-box; padding: 0 8px 4px; gap: 12px; }
+      .dev-ctl { flex: 0 0 100%; display: flex; align-items: center; gap: 2px; box-sizing: border-box; padding: 0 0 4px 8px; }
+      .dev-ctl .vol { flex: 1; min-width: 0; gap: 12px; margin-right: 6px; }
       .dev { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; padding-right: 8px; border-radius: 14px; }
       .dev.here { background: var(--yt-surface); background: color-mix(in srgb, var(--yt-accent) 16%, transparent); }
       .dev-pick { flex: 1; min-width: 0; min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border: 0; border-radius: 14px; background: none; color: inherit; text-align: left; }
@@ -1870,7 +2095,6 @@ class YouTubeFeedCard extends HTMLElement {
       .state { font-size: 12px; color: var(--success-color, #86efac); }
       .bar { display: flex; gap: 3px; height: 4px; }
       .bar span:first-child { background: var(--yt-accent); border-radius: 2px; }
-      .np-fill { transition: width 1s linear; }
       .bar span:last-child { flex: 1; background: var(--divider-color, #3a3a3a); border-radius: 2px; }
       .empty { padding: 16px; color: var(--yt-muted); font-size: 14px; }
       .act.more { grid-column: 1 / -1; flex: none; width: 100%; background: var(--yt-surface); }
