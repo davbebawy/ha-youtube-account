@@ -37,6 +37,9 @@
  *         data: { source: YouTube }
  *   player_options:              # with no players list: name/open/app per found player
  *     media_player.youtube_on_tv: { name: Apple TV, open: { ... }, app: media_player.mutube }
+ *   (per player) volume: number.x   # volume slider while in use: a number, or a media_player
+ *     or { entity: media_player.x, action: script.y, step: 2 }: the script gets level, 0-100;
+ *     default for a wall panel: number.<panel>_volume; volume: false shows none
  *   exclude: [media_player.x]    # with no players list: players to leave out
  *   layout: auto                 # auto | list | grid (auto: grid from 520 px)
  *   ios_browser: brave           # optional: "Here" links open in Brave on iPhone/iPad
@@ -60,6 +63,9 @@ const OPEN_SETTLE_MS = 2000;
 // in front: the Apple TV screensaver leaves MuTube's app_state at foreground.
 // Keep it below the Apple TV's screensaver delay (Settings > General > Screen Saver).
 const APP_FRONT_MS = 3 * 60 * 1000;
+// A volume set here shows until the player reports it, or this long after the
+// call was answered: a soundbar passes through the levels in between.
+const VOLUME_SETTLE_MS = 3000;
 // Overlay actions that go to the YouTube account, not the TV: they hold no buttons.
 const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
 // Actions that take their tile off the list, so another slides under the pointer.
@@ -115,6 +121,7 @@ const ICON = {
   laptop: line('<rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 20h20"/>'),
   chevron: line('<path d="M6 9l6 6 6-6"/>', 18),
   check: line('<path d="M5 12.5l4.5 4.5L19 7.5"/>', 16),
+  volume: line('<path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5z"/><path d="M15.5 9a4.2 4.2 0 0 1 0 6M18 6.5a7.8 7.8 0 0 1 0 11"/>', 20),
   close: line('<path d="M6 6l12 12M18 6L6 18"/>'),
   play: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M7 4v16l13-8z"/></svg>',
   next: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 5l9 7-9 7z"/><path d="M19 5v14"/></svg>',
@@ -137,6 +144,7 @@ class YouTubeFeedCard extends HTMLElement {
     this._playPick = this._playPick || 0; // counts plays asked for; only the newest is sent
     this._joining = this._joining || new Set(); // panels asked to join a group, not answered yet
     this._opening = this._opening || new Map(); // player entity to its open of YouTube under way
+    this._volumes = this._volumes || new Map(); // player entity to the volume set here and not reported yet
     this._toast = null;
     this._confirm = false;
     this._settings = null; // the open settings panel: { value, saving, error }
@@ -171,6 +179,7 @@ class YouTubeFeedCard extends HTMLElement {
       this._lastLiveKey = liveKey;
       this._renderLive();
     }
+    this._syncVolumes();
     if (first) this._maybeRefresh();
     this._syncQueue();
     for (const el of this._npCards || []) el.hass = hass;
@@ -194,6 +203,7 @@ class YouTubeFeedCard extends HTMLElement {
     clearInterval(this._tick);
     this._unsubQueue();
     this._closeDevices();
+    this._endVolumeDrag();
   }
 
   getCardSize() {
@@ -260,6 +270,109 @@ class YouTubeFeedCard extends HTMLElement {
     return ["unavailable", "unknown"].includes(this._state(player.entity)?.state);
   }
 
+  // How a player's volume is read and set, null when it has none or is not there.
+  // A wall panel's is the kiosk's own number; the option volume names another.
+  _volume(player) {
+    let opt = player.volume;
+    if (opt === undefined && this._isPanel(player)) opt = player.entity.replace(/^media_player\.(.+)_youtube$/, "number.$1_volume");
+    if (!opt) return null;
+    const { entity, action, step } = typeof opt === "string" ? { entity: opt } : opt;
+    const s = this._state(entity);
+    if (!s || ["unavailable", "unknown"].includes(s.state)) return null;
+    const a = s.attributes || {};
+    if (!entity.startsWith("media_player.")) {
+      const value = parseFloat(s.state);
+      if (isNaN(value)) return null;
+      return { value, min: a.min ?? 0, max: a.max ?? 100, step: step || a.step || 1, call: (v) => [...(action || `${entity.split(".")[0]}.set_value`).split("."), action ? { level: v } : { entity_id: entity, value: v }] };
+    }
+    if (a.volume_level == null) return null;
+    return { value: Math.round(a.volume_level * 100), min: 0, max: 100, step: step || 1, call: (v) => (action ? [...action.split("."), { level: v }] : ["media_player", "volume_set", { entity_id: entity, volume_level: v / 100 }]) };
+  }
+
+  // The slider of one player, alone or in a group; only while a video is open there.
+  // Its value is not in the HTML: _syncVolumes sets it in place, so a volume
+  // change redraws nothing and a drag goes on.
+  _volumeRow(player, named = false) {
+    const v = this._inUse(player) && this._volume(player);
+    if (!v) return "";
+    const name = esc(this._playerName(player));
+    return `<label class="vol" title="Volume of ${name}">${ICON.volume}${named ? `<span class="vol-name">${name}</span>` : ""}<input type="range" data-act="volume" data-player="${esc(player.entity)}" min="${v.min}" max="${v.max}" step="${v.step}" aria-label="Volume of ${name}"><span class="vol-val"></span></label>`;
+  }
+
+  // Sets every slider to its player's volume, except the one being dragged.
+  _syncVolumes(root = this.shadowRoot) {
+    root?.querySelectorAll(".vol input").forEach((el) => {
+      if (el === this._volumeDrag) return;
+      const id = el.dataset.player;
+      const v = this._volume(this._players().find((p) => p.entity === id) || { entity: id });
+      if (!v) return;
+      const set = this._volumes.get(id);
+      if (set && Math.abs(set.value - v.value) < v.step) this._volumes.delete(id);
+      this._showVolume(el, this._volumes.get(id)?.value ?? v.value);
+    });
+  }
+
+  _showVolume(el, value) {
+    if (Number(el.value) !== value) el.value = String(value);
+    el.style.setProperty("--fill", `${(100 * (value - el.min)) / (el.max - el.min || 1)}%`);
+    el.parentNode.querySelector(".vol-val").textContent = String(Math.round(value));
+  }
+
+  // A drag holds off redraws of its part (_part) until it ends. A slider let go
+  // where it started sends no change event, so the pointer's end counts too; it
+  // waits for a change event that comes after it.
+  _startVolumeDrag(el) {
+    clearTimeout(this._volumeTimer); // grabbed again right after it was let go
+    this._showVolume(el, Number(el.value));
+    if (this._volumeDrag === el) return;
+    this._endVolumeDrag();
+    this._volumeDrag = el;
+    this._volumeUp = () => {
+      clearTimeout(this._volumeTimer);
+      this._volumeTimer = setTimeout(() => {
+        this._endVolumeDrag();
+        this._renderLive();
+        this._syncVolumes(); // nothing was sent: back to the real level
+      }, 300);
+    };
+    window.addEventListener("pointerup", this._volumeUp);
+    window.addEventListener("pointercancel", this._volumeUp);
+  }
+
+  _endVolumeDrag() {
+    clearTimeout(this._volumeTimer);
+    window.removeEventListener("pointerup", this._volumeUp);
+    window.removeEventListener("pointercancel", this._volumeUp);
+    this._volumeDrag = null;
+  }
+
+  // Sent when the slider is let go. It holds no buttons, and of several calls to
+  // one player only the newest counts: a newer one ends the soundbar's older run.
+  async _setVolume(el) {
+    const id = el.dataset.player;
+    const player = this._players().find((p) => p.entity === id) || { entity: id };
+    const value = Number(el.value);
+    const v = this._volume(player);
+    this._endVolumeDrag();
+    if (!v) return this._renderLive();
+    const set = { value };
+    this._volumes.set(id, set);
+    this._renderLive();
+    this._syncVolumes(); // the same player's other slider
+    const drop = () => {
+      if (this._volumes.get(id) !== set) return;
+      this._volumes.delete(id);
+      this._syncVolumes();
+    };
+    try {
+      await this._hass.callService(...v.call(value));
+      setTimeout(drop, VOLUME_SETTLE_MS);
+    } catch (err) {
+      if (this._volumes.get(id) === set) this._showToast(err.message || `Volume not set on ${this._playerName(player)}`, true);
+      drop();
+    }
+  }
+
   // A video is open there, playing or paused.
   _inUse(player) {
     const s = this._state(player.entity);
@@ -324,7 +437,7 @@ class YouTubeFeedCard extends HTMLElement {
       }
     }
     const here = o.entity === p.entity;
-    return `<div class="dev ${here ? "here" : ""} ${at >= 0 ? "synced" : ""}"><button class="dev-pick" data-act="target" ${id} ${here ? 'aria-current="true"' : ""}>${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${name}</span><span class="dev-note">${esc(note)}</span></span></button>${acts}</div>`;
+    return `<div class="dev ${here ? "here" : ""} ${at >= 0 ? "synced" : ""}"><button class="dev-pick" data-act="target" ${id} ${here ? 'aria-current="true"' : ""}>${this._deviceIcon(o)}<span class="dev-text"><span class="dev-name">${name}</span><span class="dev-note">${esc(note)}</span></span></button>${acts}${this._volumeRow(o)}</div>`;
   }
 
   _dialog() {
@@ -483,7 +596,9 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   _liveKey() {
-    return this._keyOf([this._sessionId(), ...this._players().map((p) => p.entity)]);
+    // A volume that comes or goes adds or drops its slider; a new level does not count.
+    const players = this._players();
+    return `${this._keyOf([this._sessionId(), ...players.map((p) => p.entity)])}#${players.map((p) => (this._volume(p) ? 1 : 0)).join("")}`;
   }
 
   _isGrid() {
@@ -1187,9 +1302,16 @@ class YouTubeFeedCard extends HTMLElement {
     if (open) setTimeout(() => this._openDevices()); // once its button is drawn
     const card = root.querySelector("ha-card");
     card.addEventListener("click", (ev) => this._onClick(ev));
-    card.addEventListener("pointerdown", (ev) => this._dragStart(ev));
+    card.addEventListener("pointerdown", (ev) => {
+      if (ev.target.matches?.(".vol input")) this._startVolumeDrag(ev.target);
+      else this._dragStart(ev);
+    });
     card.addEventListener("input", (ev) => {
       if (this._settings && ev.target.matches?.(".settings input")) this._settings.value = ev.target.value;
+      if (ev.target.matches?.(".vol input")) this._startVolumeDrag(ev.target);
+    });
+    card.addEventListener("change", (ev) => {
+      if (ev.target.matches?.(".vol input")) this._setVolume(ev.target);
     });
     // With a mouse, a video's actions show while the pointer is on it.
     // After a click that took a tile away, only once the pointer moves again.
@@ -1225,6 +1347,7 @@ class YouTubeFeedCard extends HTMLElement {
   _part(sel, html) {
     const el = this.shadowRoot.querySelector(sel);
     if (!el || el._html === html) return;
+    if (this._volumeDrag && el.contains(this._volumeDrag)) return; // drawn when the drag ends
     const top = el.querySelector(".queue")?.scrollTop;
     el.innerHTML = html;
     el._html = html;
@@ -1232,6 +1355,7 @@ class YouTubeFeedCard extends HTMLElement {
       const queue = el.querySelector(".queue");
       if (queue) queue.scrollTop = top;
     }
+    this._syncVolumes(el);
   }
 
   // Brings the feed to its new rows. A row that did not change keeps its element
@@ -1566,9 +1690,16 @@ class YouTubeFeedCard extends HTMLElement {
       body = `<div class="np-video"><img src="https://i.ytimg.com/vi/${encodeURIComponent(a.media_content_id)}/mqdefault.jpg" alt="">
           <div class="np-meta"><div class="name">${esc(a.media_title || a.media_content_id)}</div><div class="muted"><span class="np-time"></span>${s.state === "playing" ? "" : ` <span class="state">${esc(s.state)}</span>`}</div></div></div>
         <div class="bar"><span class="np-fill"></span><span></span></div>
+        ${this._npVolumes(p)}
         <div class="acts wrap">${this._laterButton(a.media_content_id)}<a class="act np-here" href="#" target="_blank" rel="noopener">Open here</a></div>`;
     }
     return `<div class="panel" ${this._inUse(p) ? `data-np="${esc(p.entity)}"` : ""}>${this._devicePill(p)}${body}</div>`;
+  }
+
+  // The picked player's volume; in a group one slider for each member, by name.
+  _npVolumes(p) {
+    const group = this._group(p);
+    return group.length > 1 ? group.map((g) => this._volumeRow(g, true)).join("") : this._volumeRow(p);
   }
 
   // The Now playing clock of one player: position and rate at a time. It runs
@@ -1656,7 +1787,17 @@ class YouTubeFeedCard extends HTMLElement {
       .dev-head button.icon { background: transparent; }
       .dev-list h3 { margin: 0; padding: 14px 8px 4px; font-size: 13px; font-weight: 600; color: var(--yt-muted); }
       .dev-list h3:first-child { padding-top: 4px; }
-      .dev { display: flex; align-items: center; gap: 6px; padding-right: 8px; border-radius: 14px; }
+      .vol { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+      .vol svg { flex: none; color: var(--yt-muted); }
+      .vol input { flex: 1; min-width: 0; height: 44px; margin: 0; -webkit-appearance: none; appearance: none; background: linear-gradient(to right, var(--yt-accent) var(--fill, 0%), var(--divider-color, #3a3a3a) var(--fill, 0%)) center / 100% 6px no-repeat; cursor: pointer; touch-action: pan-y; }
+      .vol input::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
+      .vol input::-moz-range-track { background: none; }
+      .vol input::-moz-range-thumb { width: 20px; height: 20px; border: 0; border-radius: 10px; background: var(--yt-accent); }
+      .vol input:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: -8px; border-radius: 12px; }
+      .vol-name { flex: none; width: 30%; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+      .vol-val { flex: none; min-width: 26px; text-align: right; font-size: 13px; color: var(--yt-muted); font-variant-numeric: tabular-nums; }
+      .dev .vol { flex: 0 0 100%; box-sizing: border-box; padding: 0 8px 4px; gap: 12px; }
+      .dev { display: flex; flex-wrap: wrap; align-items: center; gap: 0 6px; padding-right: 8px; border-radius: 14px; }
       .dev.here { background: var(--yt-surface); background: color-mix(in srgb, var(--yt-accent) 16%, transparent); }
       .dev-pick { flex: 1; min-width: 0; min-height: 56px; display: flex; align-items: center; gap: 12px; padding: 6px 8px; border: 0; border-radius: 14px; background: none; color: inherit; text-align: left; }
       button.dev-pick, .dev-act, .dev-off { cursor: pointer; }

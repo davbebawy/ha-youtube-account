@@ -631,6 +631,90 @@ c6._choice = c6._target = P;
 const tv6 = grouped(null, "idle");
 c6.hass = { ...tv6, states: { ...tv6.states, [P]: st("playing", vid, "tv") } };
 assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
+// Volume: one slider per player in use, each for its own player, in a group too.
+{
+  const vols = (kitchen, members = [K, D], title = "Vid") => {
+    const h = grouped(members, "idle");
+    return { ...h, callService: (...a) => { calls.push(a); return volAnswer(); }, states: { ...h.states,
+      [K]: st("playing", { ...vid, media_title: title, friendly_name: "Kitchen", group_members: members }, title),
+      "number.kitchen_portal_volume": st(String(kitchen), { min: 0, max: 100, step: 1 }),
+      "number.df21t_volume": st("28.0", { min: 0, max: 100, step: 1 }),
+      "number.bedside_portal_volume": st("67.0", {}),
+      "media_player.bar": st("on", { volume_level: 0.48 }) } };
+  };
+  let volAnswer = async () => {};
+  const slider = (id, where = dlg6) => where.querySelector(`.vol input[data-player="${id}"]`);
+  const np = root6.querySelector(".live-np");
+  const fire = (el, type) => el.dispatchEvent(new w.Event(type, { bubbles: true }));
+  const shown = (el) => [el.value, el.parentNode.querySelector(".vol-val").textContent];
+  c6._choice = c6._target = K;
+  c6.hass = vols("22.0");
+  if (!dlg6.open) click(root6.querySelector('[data-act="devices"]'));
+  assert.deepEqual([...dlg6.querySelectorAll(".vol input")].map((e) => e.dataset.player), [K, D], "a slider on a player not in use, or none on one that is");
+  assert.deepEqual([...np.querySelectorAll(".vol")].map((e) => e.querySelector(".vol-name").textContent), ["Kitchen", "DF21T"]);
+  assert.deepEqual(shown(slider(K)), ["22", "22"]);
+  // A new level moves the slider in place.
+  const kept = slider(K);
+  c6.hass = vols("30.0");
+  assert.equal(slider(K), kept, "a volume change redrew the row");
+  assert.deepEqual(shown(kept), ["30", "30"]);
+  // A follower's slider sets the follower, not the leader.
+  calls.length = 0;
+  slider(D).value = "40";
+  fire(slider(D), "input");
+  assert.equal(calls.length, 0, "sent before it was let go");
+  // While dragging: no redraw under the finger, and no jump back.
+  const dragged = slider(D);
+  c6.hass = vols("30.0", [K, D], "Next video");
+  assert.equal(slider(D), dragged, "a redraw dropped the drag");
+  assert.equal(dragged.value, "40");
+  fire(dragged, "change");
+  await settle();
+  assert.deepEqual(calls, [["number", "set_value", { entity_id: "number.df21t_volume", value: 40 }]]);
+  assert.ok(rows6()[0].includes("Next video"), "the held redraw never came");
+  assert.deepEqual([shown(slider(D)), shown(slider(D, np))], [["40", "40"], ["40", "40"]], "fell back to the old level before the report");
+  // Let go with no change event (a touch that became a scroll): nothing sent, the real level back.
+  calls.length = 0;
+  const wait = (ms) => new Promise((res) => setTimeout(res, ms));
+  fire(slider(K), "pointerdown");
+  slider(K).value = "70";
+  fire(slider(K), "input");
+  window.dispatchEvent(new w.Event("pointercancel"));
+  // Grabbed again at once: the first end does not end this drag.
+  await wait(100);
+  fire(slider(K), "pointerdown");
+  await wait(300);
+  assert.equal(c6._volumeDrag, slider(K), "the second drag lost its hold");
+  window.dispatchEvent(new w.Event("pointerup"));
+  await wait(350);
+  assert.equal(c6._volumeDrag, null);
+  assert.deepEqual([shown(slider(K)), calls], [["30", "30"], []], "a level that was never sent stayed");
+  // A failed call goes back to what the player reports.
+  volAnswer = async () => { throw new Error("no"); };
+  slider(K).value = "90";
+  fire(slider(K), "input");
+  fire(slider(K), "change");
+  await settle();
+  assert.equal(slider(K).value, "30", "a failed volume stayed");
+  // A TV: level read from one entity, set through a script. Its own slider has no name.
+  volAnswer = async () => {};
+  c6._config.player_options = { [P]: { volume: { entity: "media_player.bar", action: "script.bar_level", step: 2 } } };
+  const tv = vols("30.0", null);
+  c6._choice = c6._target = P;
+  c6.hass = { ...tv, states: { ...tv.states, [P]: st("playing", vid, "tvvol") } };
+  assert.equal(np.querySelectorAll(".vol").length, 1);
+  assert.equal(np.querySelector(".vol-name"), null);
+  assert.deepEqual(shown(slider(P, np)), ["48", "48"]);
+  calls.length = 0;
+  slider(P, np).value = "36";
+  fire(slider(P, np), "input");
+  fire(slider(P, np), "change");
+  await settle();
+  assert.deepEqual(calls, [["script", "bar_level", { level: 36 }]]);
+  // No level to read: no slider.
+  c6.hass = { ...tv, states: { ...tv.states, [P]: st("playing", vid, "tvvol"), "media_player.bar": st("unavailable", {}) } };
+  assert.equal(slider(P, np), null, "a slider without a level");
+}
 // Leaving the page closes the list: it lies above everything.
 window.dispatchEvent(new w.Event("location-changed"));
 assert.equal(dlg6.open, false, "the list stayed over the next page");
