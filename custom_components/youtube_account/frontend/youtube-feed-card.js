@@ -2356,7 +2356,7 @@ class YouTubeFeedCard extends HTMLElement {
     }
     buttons = buttons.filter(Boolean);
     // One row when the tile is wide enough, else two even rows (CSS).
-    return `<div class="ov ${buttons.length <= 4 ? "few" : buttons.length > 6 ? "many" : ""}" data-act="unpick" style="--n:${buttons.length};--half:${Math.ceil(buttons.length / 2)}">${buttons.join("")}</div>`;
+    return `<div class="ov ${buttons.length <= 4 ? "few" : ""}" data-act="unpick" style="--n:${buttons.length};--half:${Math.ceil(buttons.length / 2)}">${buttons.join("")}</div>`;
   }
 
   _continue() {
@@ -2622,17 +2622,15 @@ class YouTubeFeedCard extends HTMLElement {
       .grid .item { background: none; padding: 0; grid-template-columns: minmax(0, 1fr); grid-template-areas: "thumb" "meta"; gap: 8px; }
       .thumb { grid-area: thumb; position: relative; min-width: 0; aspect-ratio: 16 / 9; border-radius: 10px; background: #2b3a4a; cursor: pointer; -webkit-tap-highlight-color: transparent; }
       .thumb:focus-visible { outline: 2px solid var(--yt-accent); outline-offset: 2px; }
-      .ov { --cols: var(--half); position: absolute; z-index: 2; inset: 0; border-radius: 16px; background: rgba(0,0,0,.72); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); display: grid; grid-template-columns: repeat(var(--cols), auto); align-content: center; justify-content: center; gap: 10px; padding: 6px; animation: ov-in .12s ease-out; }
-      .grid .ov { bottom: auto; aspect-ratio: 16 / 9; border-radius: 10px; gap: 6px; }
+      .ov { --cols: var(--half); position: absolute; z-index: 2; inset: 0; border-radius: 16px; background: rgba(0,0,0,.72); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); display: grid; grid-template-columns: repeat(var(--cols), minmax(0, var(--size, 48px))); align-content: center; justify-content: center; gap: 6px; padding: 6px; animation: ov-in .12s ease-out; }
+      .grid .ov { --size: 38px; bottom: auto; aspect-ratio: 16 / 9; border-radius: 10px; }
       .ov.few { --cols: var(--n); }
-      @container (min-width: 270px) { .ov:not(.many) { --cols: var(--n); } }
-      @container (min-width: 320px) { .ov.many { --cols: var(--n); gap: 6px; } .ov.many .ov-btn { width: 38px; height: 38px; } }
+      @container (min-width: 270px) { .ov { --cols: var(--n); } }
       [data-tip] { position: relative; }
       [data-tip]:hover::after, [data-tip]:focus-visible::after { content: attr(data-tip); position: absolute; z-index: 5; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,.92); color: #fff; font-size: 12px; font-weight: 500; line-height: 1.3; white-space: nowrap; pointer-events: none; }
       .head [data-tip]:hover::after, .head [data-tip]:focus-visible::after { bottom: auto; top: calc(100% + 6px); left: auto; right: 0; transform: none; }
       @keyframes ov-in { from { opacity: 0; } }
-      .ov-btn { flex: 0 0 auto; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 24px; background: rgba(255,255,255,.16); color: #fff; display: flex; align-items: center; justify-content: center; cursor: pointer; text-decoration: none; }
-      .grid .ov-btn { width: 38px; height: 38px; border-radius: 19px; }
+      .ov-btn { box-sizing: border-box; width: 100%; aspect-ratio: 1; padding: 0; border: 0; border-radius: 50%; background: rgba(255,255,255,.16); color: #fff; display: flex; align-items: center; justify-content: center; cursor: pointer; text-decoration: none; }
       .ov-btn svg { width: 22px; height: 22px; }
       .grid .ov-btn svg { width: 19px; height: 19px; }
       .ov-btn.primary { background: var(--yt-accent); color: var(--text-primary-color, #fff); }
