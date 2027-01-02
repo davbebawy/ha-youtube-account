@@ -33,6 +33,7 @@ from .const import DOMAIN, MIX_LIMIT, PLAYER_PLATFORMS, PLAYLIST_LIMIT, TV_PLATF
 from .coordinator import YouTubeAccountCoordinator, async_expand_list, async_get_account
 from .move import async_move, check_reachable
 from .panel import async_get_panel
+from .undo import async_keep, async_open_on, async_undo, async_undone
 
 SERVICE_PLAY = "play"
 SERVICE_MOVE = "move"
@@ -44,10 +45,14 @@ SERVICE_REMOVE_FROM_WATCH_LATER = "remove_from_watch_later"
 SERVICE_ADD_TO_WATCH_LATER = "add_to_watch_later"
 SERVICE_MOVE_IN_WATCH_LATER = "move_in_watch_later"
 SERVICE_FOLLOW_WATCH_LATER = "follow_watch_later"
+SERVICE_NOT_INTERESTED = "not_interested"
+SERVICE_UNDO = "undo"
 ATTR_AFTER = "after"
+ATTR_CHANNEL = "channel"
 ATTR_FOLLOW = "follow"
 ATTR_MEDIA = "media"
 ATTR_TARGET = "target"
+ATTR_UNDO_ID = "undo_id"
 ATTR_VIDEO = "video"
 ATTR_MAX_AGE = "max_age"
 ATTR_MORE = "more"
@@ -59,8 +64,11 @@ EXTRA_LIST_ID = "list_id"
 # The second the first video starts from.
 EXTRA_POSITION = "position"
 
+_UNDO_ID = vol.All(cv.string, vol.Length(min=1, max=64))
+
 PLAY_SCHEMA = vol.Schema(
     {
+        vol.Optional(ATTR_UNDO_ID): _UNDO_ID,
         vol.Required(ATTR_ENTITY_ID): cv.entity_id,
         vol.Required(ATTR_MEDIA): cv.string,
         vol.Optional(ATTR_MEDIA_ENQUEUE): vol.Coerce(MediaPlayerEnqueue),
@@ -83,12 +91,18 @@ MUSIC_FEED_SCHEMA = REFRESH_SCHEMA.extend(
     {vol.Optional(ATTR_MORE, default=False): cv.boolean}
 )
 VIDEO_SCHEMA = vol.Schema({vol.Required(ATTR_VIDEO): cv.string})
+MARK_WATCHED_SCHEMA = VIDEO_SCHEMA.extend({vol.Optional(ATTR_UNDO_ID): _UNDO_ID})
+NOT_INTERESTED_SCHEMA = MARK_WATCHED_SCHEMA.extend(
+    {vol.Optional(ATTR_CHANNEL, default=False): cv.boolean}
+)
+UNDO_SCHEMA = vol.Schema({vol.Required(ATTR_UNDO_ID): _UNDO_ID})
 MOVE_SCHEMA = vol.Schema(
     {vol.Required(ATTR_VIDEO): cv.string, vol.Optional(ATTR_AFTER): cv.string}
 )
 REMOVE_FROM_WATCH_LATER_SCHEMA = vol.All(
     vol.Schema(
         {
+            vol.Optional(ATTR_UNDO_ID): _UNDO_ID,
             vol.Optional(ATTR_VIDEOS): vol.All(cv.ensure_list, [cv.string]),
             vol.Optional(ATTR_MIN_PERCENT): vol.All(
                 vol.Coerce(int), vol.Range(min=1, max=100)
@@ -116,6 +130,13 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
             # A panel opens a list itself, but its queue takes videos only.
             expand=panel is None or enqueue == MediaPlayerEnqueue.ADD,
         )
+        undo_id = call.data.get(ATTR_UNDO_ID)
+        replaces = enqueue in (
+            None,
+            MediaPlayerEnqueue.PLAY,
+            MediaPlayerEnqueue.REPLACE,
+        )
+        replaced = async_open_on(hass, entity_id) if undo_id and replaces else None
         await hass.services.async_call(
             MEDIA_PLAYER_DOMAIN,
             SERVICE_PLAY_MEDIA,
@@ -123,6 +144,11 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
             blocking=True,
             context=call.context,
         )
+        if undo_id and replaced is not None:
+            async_keep(hass, undo_id, replaced)
+
+    async def undo(call: ServiceCall) -> None:
+        await async_undo(hass, call.data[ATTR_UNDO_ID], call.context)
 
     async def move(call: ServiceCall) -> None:
         for entity_id in (call.data.get(ATTR_ENTITY_ID), call.data[ATTR_TARGET]):
@@ -163,9 +189,21 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
             "more": music.more is not None,
         }
 
+    # An entry reloaded during the wait has a new account: the one to change then.
     async def mark_watched(call: ServiceCall) -> None:
         account = _account(hass)
-        await account.async_mark_watched(_video_id(call.data[ATTR_VIDEO]))
+        video_id = _video_id(call.data[ATTR_VIDEO])
+        if not await async_undone(hass, call.data.get(ATTR_UNDO_ID)):
+            await (async_get_account(hass) or account).async_mark_watched(video_id)
+
+    async def not_interested(call: ServiceCall) -> None:
+        account = _account(hass)
+        # Found before the wait: a read meanwhile can take the tile away.
+        token, video_ids = account.find_dismissal(
+            _video_id(call.data[ATTR_VIDEO]), call.data[ATTR_CHANNEL]
+        )
+        if not await async_undone(hass, call.data.get(ATTR_UNDO_ID)):
+            await (async_get_account(hass) or account).async_dismiss(token, video_ids)
 
     async def add_to_watch_later(call: ServiceCall) -> None:
         account = _account(hass)
@@ -183,6 +221,9 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
         video_ids = None
         if ATTR_VIDEOS in call.data:
             video_ids = [_video_id(video) for video in call.data[ATTR_VIDEOS]]
+        if await async_undone(hass, call.data.get(ATTR_UNDO_ID)):
+            return {"removed": []}
+        account = async_get_account(hass) or account
         removed = await account.async_remove_from_watch_later(
             video_ids, call.data.get(ATTR_MIN_PERCENT)
         )
@@ -205,8 +246,12 @@ def async_setup_services(hass: HomeAssistant) -> None:  # noqa: PLR0915
     )
     hass.services.async_register(DOMAIN, SERVICE_LOAD_MORE, load_more)
     hass.services.async_register(
-        DOMAIN, SERVICE_MARK_WATCHED, mark_watched, VIDEO_SCHEMA
+        DOMAIN, SERVICE_MARK_WATCHED, mark_watched, MARK_WATCHED_SCHEMA
     )
+    hass.services.async_register(
+        DOMAIN, SERVICE_NOT_INTERESTED, not_interested, NOT_INTERESTED_SCHEMA
+    )
+    hass.services.async_register(DOMAIN, SERVICE_UNDO, undo, UNDO_SCHEMA)
     hass.services.async_register(
         DOMAIN, SERVICE_ADD_TO_WATCH_LATER, add_to_watch_later, VIDEO_SCHEMA
     )

@@ -30,11 +30,6 @@ class YouTubeRefreshFeedButton(YouTubeAccountEntity, ButtonEntity):
         """Initialize the button."""
         super().__init__(coordinator, "refresh_feed")
 
-    @property
-    def available(self) -> bool:
-        """Stay available, so a failed read can be tried again."""
-        return True
-
     async def async_press(self) -> None:
         """Read the feed."""
-        await self.coordinator.async_request_refresh()
+        await self.coordinator.async_refresh_if_older(None)

@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
+from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
@@ -567,3 +568,84 @@ async def test_bring_here_answers_before_the_kiosk_gives_up(
     await panel.state(status="playing", video=A)
     await hass.async_block_till_done()
     assert [c.data["entity_id"] for c in stop] == [TV]
+
+
+async def test_undo_brings_back_a_replaced_video(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    """The video, its list and its place."""
+    await panel.state(**{**PLAYING, "speed": 1})
+    await hass.async_block_till_done()
+    plays = async_mock_service(hass, "media_player", "play_media")
+    play = {"entity_id": PANEL, "media": A, "undo_id": "u"}
+    await _call(hass, DOMAIN, "play", **play)
+    await _call(hass, DOMAIN, "undo", undo_id="u")
+    assert plays[1].data["entity_id"] == PANEL
+    assert plays[1].data["media_content_id"] == B
+    assert plays[1].data["extra"]["list_id"] == "WL"
+    assert plays[1].data["extra"]["position"] == pytest.approx(100, abs=1)
+    with pytest.raises(ServiceValidationError, match="Too late"):
+        await _call(hass, DOMAIN, "undo", undo_id="u")
+
+
+async def test_undo_brings_back_a_tv_queue(
+    hass: HomeAssistant, init_account: MockConfigEntry
+) -> None:
+    """The video with its queue, paused again as it was."""
+    _tv(hass, "paused", media_content_id=B, media_position=50)
+    plays = async_mock_service(hass, "media_player", "play_media")
+    pauses = async_mock_service(hass, "media_player", "media_pause")
+    with patch(
+        "custom_components.youtube_account.undo.queued_on", return_value=[C, "x"]
+    ):
+        await _call(hass, DOMAIN, "play", entity_id=TV, media=A, undo_id="u")
+    _tv(hass, "playing", media_content_id=B)
+    await _call(hass, DOMAIN, "undo", undo_id="u")
+    assert plays[1].data["media_content_id"] == f"{B},{C},x"
+    assert plays[1].data["extra"] == {"position": 50}
+    assert len(pauses) == 1
+
+
+async def test_nothing_replaced_nothing_to_undo(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    async_mock_service(hass, "media_player", "play_media")
+    await _call(hass, DOMAIN, "play", entity_id=PANEL, media=A, undo_id="u")
+    with pytest.raises(ServiceValidationError, match="Too late"):
+        await _call(hass, DOMAIN, "undo", undo_id="u")
+
+
+async def test_a_panel_video_goes_on_where_it_stopped(
+    hass: HomeAssistant, panel: FakePanel
+) -> None:
+    """Also when the list's own place is older."""
+    await panel.state(**{**PLAYING, "status": "paused", "position": 222})
+    await hass.async_block_till_done()
+    await panel.state(status="idle")
+    await hass.async_block_till_done()
+    _tv(hass, "idle")
+    plays = async_mock_service(hass, "media_player", "play_media")
+    await _call(hass, DOMAIN, "play", entity_id=TV, media=B)
+    assert plays[0].data["extra"] == {"position": 222}
+
+
+async def test_time_away_is_not_played(
+    hass: HomeAssistant,
+    panel: FakePanel,
+    hass_ws_client: WebSocketGenerator,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A panel that drops off for 20 minutes goes on where it was."""
+    await panel.state(**{**PLAYING, "speed": 1})
+    await panel.client.close()
+    await hass.async_block_till_done()
+    freezer.tick(1200)
+    back = FakePanel(await hass_ws_client(hass), "kitchen_portal")
+    await back.connect("Kitchen Portal")
+    await hass.async_block_till_done()
+    await back.state(status="idle")
+    await hass.async_block_till_done()
+    _tv(hass, "idle")
+    plays = async_mock_service(hass, "media_player", "play_media")
+    await _call(hass, DOMAIN, "play", entity_id=TV, media=B)
+    assert plays[0].data["extra"]["position"] == pytest.approx(100, abs=2)

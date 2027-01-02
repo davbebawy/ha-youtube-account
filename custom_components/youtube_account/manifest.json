@@ -25,5 +25,5 @@
     "yt-dlp>=2026.7.4"
   ],
   "single_config_entry": true,
-  "version": "1.11.1"
+  "version": "1.12.0"
 }

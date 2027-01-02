@@ -24,6 +24,8 @@ eval(readFileSync(new URL("../../custom_components/youtube_account/frontend/yout
 const P = "media_player.youtube_on_tv";
 const st = (state, attributes, lu = "1") => ({ state, attributes, last_updated: lu });
 const calls = [];
+// A call as sent, less the id it can be undone by, which is new each time.
+const bare = ([domain, service, { undo_id, ...data }]) => [domain, service, data];
 const base = {
   "sensor.youtube_account_home_feed": st("2", { updated_at: new Date().toISOString(), items: [
     { kind: "video", id: "v1", title: "Vid", channel: "Chan", details: "1.5M views", percent: 42, duration: 511, thumbnail: "t1", url: "u" },
@@ -34,7 +36,7 @@ const base = {
     { id: "c", title: "C", channel: "C", percent: 92, duration: 60, url: "u" } ] }),
 };
 const hass = (pos, lu) => ({
-  callService: async (...a) => { calls.push(a); },
+  callService: async (...a) => { calls.push(bare(a)); },
   entities: { [P]: { platform: "youtube_on_tv" } },
   states: { ...base, [P]: st("playing", { media_content_id: "v1", media_title: "Vid", media_position: pos, media_duration: 511, media_position_updated_at: new Date().toISOString(), friendly_name: "YouTube on TV" }, lu) },
 });
@@ -221,7 +223,7 @@ const qcalls = [];
 const ws = [];
 const qhass = (lu = "7") => ({
   callWS: async (m) => { ws.push(m); },
-  callService: async (...a) => { qcalls.push(a); if (fail) throw new Error("TV is off"); },
+  callService: async (...a) => { qcalls.push(bare(a)); if (fail) throw new Error("TV is off"); },
   connection: { subscribeMessage: async (cb, msg) => { subs.push({ cb, msg }); return () => { subs.find((x) => x.cb === cb).off = true; }; } },
   entities: { [P]: { platform: "youtube_on_tv", device_id: "d1" }, [Qd]: { platform: "youtube_on_tv", device_id: "d1" } },
   states: {
@@ -292,7 +294,7 @@ assert.ok(subs[0].off, "queue subscription left open");
 const oc = [];
 let tvState = "off";
 const ohass = () => ({
-  callService: async (...a) => { oc.push(a); },
+  callService: async (...a) => { oc.push(bare(a)); },
   entities: { [P]: { platform: "youtube_on_tv" } },
   states: { ...base, [P]: st(tvState, { friendly_name: "YouTube on TV" }, tvState) },
 });
@@ -514,6 +516,85 @@ sent.at(-1).rej(new Error("no luck"));
 await settle();
 c5._showToast("Saved to Watch Later");
 assert.equal(r5.querySelector(".toast").textContent, "no luck");
+// Undo: the message offers it, Home Assistant stops the change, the tile is back.
+const act5 = (label) => click([...r5.querySelectorAll(".toast button")].find((b) => b.textContent === label));
+const feed5 = fhass(["p", "q", "s"], []);
+const items5 = feed5.states["sensor.youtube_account_home_feed"].attributes.items;
+Object.assign(items5[0], { channel: "X", dismiss: true, dismiss_channel: true });
+items5[1].channel = "X";
+c5._toast = null;
+c5._hover = () => false;
+c5.hass = feed5;
+c5._gone.clear();
+c5._render();
+sent.length = 0;
+c5._pick("s");
+assert.equal(r5.querySelector('[data-act="dismiss"]'), null, "offered without YouTube's token");
+click(r5.querySelector('[data-act="watched"]'));
+assert.deepEqual([...tiles().keys()], ["p", "q"]);
+c5._showToast("Playing on TV");
+act5("Undo"); // still there: a plain message does not cover it
+assert.deepEqual(sent.map((c) => [c.s, c.data.undo_id]), [["mark_watched", sent[0].data.undo_id], ["undo", sent[0].data.undo_id]]);
+sent[0].res(); // the change ends unmade, before the undo is answered
+await settle();
+sent[1].res();
+await settle();
+assert.deepEqual([...tiles().keys()], ["p", "q", "s"], "an undone video stayed away");
+// Too late: the change was made, so the tile stays away.
+c5._pick("s");
+click(r5.querySelector('[data-act="watched"]'));
+act5("Undo");
+sent[2].res();
+sent[3].rej({ error: { message: "Too late to undo." } });
+await settle();
+assert.deepEqual([...tiles().keys()], ["p", "q"]);
+assert.equal(r5.querySelector(".toast span").textContent, "Too late to undo.", "the text inside an answer was not read");
+// Not interested, then the whole channel in its place.
+c5._toast = null;
+sent.length = 0;
+c5._pick("p");
+click(r5.querySelector('[data-act="dismiss"]'));
+assert.deepEqual([...tiles().keys()], ["q"]);
+act5("Not this channel");
+sent[0].res();
+sent[1].res();
+await settle();
+assert.deepEqual(sent.map((c) => [c.s, c.data.video, c.data.channel]), [["not_interested", "p", undefined], ["undo", undefined, undefined], ["not_interested", "p", true]]);
+assert.deepEqual([...tiles().keys()], ["empty"].slice(1), "a video of the channel stayed");
+// The card opens again: a new visit, but a change still under way stays off.
+c5._gone.add("s");
+c5._choice = P;
+c5.remove();
+document.body.appendChild(c5);
+assert.deepEqual([[...tiles().keys()], c5._choice], [["s"], null]);
+// Watched ones are off Home and counted; music stays, and an old list says so.
+c5._leaving.clear();
+c5._gone.clear();
+c5._toast = null;
+Object.assign(items5[0], { percent: 90 });
+Object.assign(items5[1], { percent: 100, music: true });
+Object.assign(feed5.states["sensor.youtube_account_home_feed"].attributes, { read_failed: true });
+c5._render();
+assert.deepEqual([...tiles().keys()], ["q", "s"]);
+assert.match(r5.querySelector(".chips").textContent, /1 watched hidden/);
+assert.match(r5.querySelector(".live-head .warn").textContent, /Could not read YouTube. This is the list from/);
+// A Play over an open video can be taken back; one on a free player has nothing to.
+sent.length = 0;
+c5._pick("s");
+click(r5.querySelector('[data-act="play"]'));
+await settle();
+assert.ok(sent[0].data.undo_id);
+sent[0].res();
+await settle();
+act5("Undo");
+assert.deepEqual([sent[1].s, sent[1].data], ["undo", { undo_id: sent[0].data.undo_id }]);
+sent[1].res();
+await settle();
+c5.hass = { ...feed5, states: { ...feed5.states, [P]: st("idle", {}, "i") } };
+c5._pick("s");
+click(r5.querySelector('[data-act="play"]'));
+await settle();
+assert.equal(sent[2].data.undo_id, undefined);
 c5.remove();
 // A wall panel is a player like a TV, but has nothing to follow.
 const K = "media_player.kitchen_portal_youtube";
@@ -561,7 +642,7 @@ click(dlg6.querySelector(".dev-off"));
 // A join holds only its own button, and the list stays open on this player.
 calls.length = 0;
 let joined;
-c6.hass = { ...grouped(null, "idle"), callService: (...a) => { calls.push(a); return new Promise((res) => { joined = res; }); } };
+c6.hass = { ...grouped(null, "idle"), callService: (...a) => { calls.push(bare(a)); return new Promise((res) => { joined = res; }); } };
 act6("join", D);
 assert.deepEqual(calls, [["media_player", "join", { entity_id: K, group_members: [D] }]]);
 assert.deepEqual(rows6().find((x) => x[0] === "DF21T"), ["DF21T", "Joining, this can take 45 s", "Move here", "Joining"]);
@@ -643,7 +724,7 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
 {
   const vols = (kitchen, members = [K, D], title = "Vid") => {
     const h = grouped(members, "idle");
-    return { ...h, callService: (...a) => { calls.push(a); return volAnswer(); }, states: { ...h.states,
+    return { ...h, callService: (...a) => { calls.push(bare(a)); return volAnswer(); }, states: { ...h.states,
       [K]: st("playing", { ...vid, media_title: title, friendly_name: "Kitchen", group_members: members }, title),
       "number.kitchen_portal_volume": st(String(kitchen), { min: 0, max: 100, step: 1 }),
       "number.df21t_volume": st("28.0", { min: 0, max: 100, step: 1 }),
@@ -729,7 +810,7 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
   const now = new Date().toISOString();
   const at = (kitchen, tv = "paused", extra = {}, features = flags) => {
     const h = grouped(null, "idle");
-    return { ...h, callService: async (...a) => { calls.push(a); }, states: { ...h.states,
+    return { ...h, callService: async (...a) => { calls.push(bare(a)); }, states: { ...h.states,
       [K]: st(kitchen, { ...vid, friendly_name: "Kitchen", media_position_updated_at: now, supported_features: features }, kitchen),
       [P]: st(tv, { ...vid, media_title: "Other", friendly_name: "YouTube on TV", media_position_updated_at: now, supported_features: flags }, tv),
       "number.kitchen_portal_volume": st("22.0", { min: 0, max: 100, step: 1 }),
@@ -890,7 +971,7 @@ assert.equal(dlg6.querySelector('[data-act="join"]'), null, "a TV offers Sync");
     return { ...h,
       connection,
       services: { youtube_account: { music_feed: {} } },
-      callService: async (...a) => { calls.push(a); },
+      callService: async (...a) => { calls.push(bare(a)); },
       callWS: async (m) => {
         asked.push(m);
         if (m.type === "youtube_account/music") return { entry_id: "E", covers: `/api/youtube_account/cover/${coverKey}/` };

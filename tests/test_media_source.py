@@ -51,7 +51,7 @@ async def test_browse(hass: HomeAssistant, source: None) -> None:
         f"{ROOT}/video/{B}",
         f"{ROOT}/video/{C}",
     ]
-    assert later.children[0].thumbnail == f"https://i.ytimg.com/vi/{A}/hqdefault.jpg"
+    assert later.children[0].thumbnail == f"https://i.ytimg.com/vi/{A}/mqdefault.jpg"
 
 
 async def test_resolve_for_the_tv(

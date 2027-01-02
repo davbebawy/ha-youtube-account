@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Coroutine, Iterable, Mapping
+import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 from functools import wraps
@@ -20,7 +21,7 @@ from homeassistant.core import (
     callback,
 )
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
-from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import entity_registry as er, issue_registry as ir
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
@@ -132,14 +133,18 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             always_update=False,
         )
         self.signed_in = True
+        # The newest read of the home feed failed: the lists are from before it.
+        self.read_failed = False
         self.music: MusicState | None = None
         self.turn = asyncio.Lock()
         self._refreshing = asyncio.Lock()
-        # Videos marked watched here; later reads leave them out too, in case
-        # YouTube keeps them in the feed for a while.
-        self._watched: set[str] = set()
-        # When a TV last left a video whose place in the lists is older than that.
+        # Videos marked watched or not interesting here; later reads leave them out
+        # too, in case YouTube keeps them in the feed for a while.
+        self._off_feed: set[str] = set()
+        # When a player last left a video whose place in the lists is older than that.
         self._played: dict[str, datetime] = {}
+        # The second a wall panel left it at; a TV has its own record.
+        self._places: dict[str, int] = {}
         self.follow = WatchLaterFollow(hass, self)
         self._cache = cache_store(hass, entry.entry_id)
         self.async_add_listener(self._save_cache)
@@ -148,7 +153,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         """Start from the last read on disk; True when it is new enough.
 
         "New enough" is the min_refresh option, so a restart reads YouTube
-        only when the feed card would have.
+        only when the feed card would have. An older one is used too, until
+        YouTube was read.
         """
         stored = await self._cache.async_load()
         if not stored:
@@ -166,18 +172,20 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         except KeyError, TypeError, ValueError:
             # Written by another version: read YouTube instead.
             return False
-        if (
-            state.updated_at is None
-            or dt_util.utcnow() - state.updated_at >= self.min_refresh
-        ):
+        if state.updated_at is None:
             return False
         self._played = {
             video_id: left
             for video_id, value in (stored.get("played") or {}).items()
             if (left := dt_util.parse_datetime(value)) is not None
         }
+        self._places = {
+            video_id: place
+            for video_id, place in (stored.get("places") or {}).items()
+            if video_id in self._played
+        }
         self.async_set_updated_data(state)
-        return True
+        return dt_util.utcnow() - state.updated_at < self.min_refresh
 
     def _cache_data(self) -> dict[str, Any] | None:
         data = self.data
@@ -192,6 +200,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             else [asdict(i) for i in data.watch_later],
             "more": data.more,
             "played": {v: left.isoformat() for v, left in self._played.items()},
+            "places": self._places,
         }
 
     @callback
@@ -213,6 +222,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
 
     @_in_turn
     async def _async_update_data(self) -> FeedState:
+        # Until it is done: last_update_success turns true at any change of the lists.
+        self.read_failed = True
         try:
             items, refreshed, shorts, more = await self.hass.async_add_executor_job(
                 youtube.fetch_feed_page, self.cookies, FEED_LIMIT
@@ -223,28 +234,55 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
                 translation_domain=DOMAIN, translation_key="signed_out"
             ) from err
         except youtube.YouTubeError as err:
+            self._note_page("home_feed", err)
             raise UpdateFailed(
                 translation_domain=DOMAIN,
                 translation_key="feed_failed",
                 translation_placeholders={"error": str(err)},
             ) from err
+        self._note_page("home_feed")
         watch_later = self.data.watch_later if self.data else None
         try:
             later, refreshed = await self.hass.async_add_executor_job(
                 youtube.fetch_watch_later, refreshed
             )
+            self._note_page("watch_later")
             watch_later = tuple(later)
             self._played.clear()
+            self._places.clear()
         except youtube.YouTubeError as err:
             LOGGER.warning("Error reading Watch Later: %s", err)
+            self._note_page("watch_later", err)
             # The old list stays, so its places stay old too.
             kept = {item.id for item in watch_later or ()}
             self._played = {v: at for v, at in self._played.items() if v in kept}
+            self._places = {v: at for v, at in self._places.items() if v in kept}
         self._set_signed_in(True)
         self._store_cookies(refreshed)
+        self.read_failed = False
         return FeedState(
-            self._unwatched(items), dt_util.utcnow(), shorts, watch_later, more
+            self._on_feed(items), dt_util.utcnow(), shorts, watch_later, more
         )
+
+    @callback
+    def _note_page(self, page: str, err: youtube.YouTubeError | None = None) -> None:
+        """Show a repair while YouTube's page has nothing this version can read.
+
+        Another error, such as no connection, says nothing about the page.
+        """
+        issue_id = f"page_changed_{page}"
+        if err is None:
+            ir.async_delete_issue(self.hass, DOMAIN, issue_id)
+        elif isinstance(err, youtube.PageChanged):
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                issue_id,
+                is_fixable=False,
+                severity=ir.IssueSeverity.WARNING,
+                translation_key="page_changed",
+                translation_placeholders={"error": str(err)},
+            )
 
     @_in_turn
     async def async_load_more(self) -> None:
@@ -254,7 +292,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         items, shorts, more = await self._async_read_page(self.data.more)
         known = {item.id for item in self.data.items}
         added = [item for item in items if item.id not in known]
-        merged = (*self.data.items, *self._unwatched(added))[:FEED_MAX]
+        merged = (*self.data.items, *self._on_feed(added))[:FEED_MAX]
         self.async_set_updated_data(
             replace(
                 self.data,
@@ -291,7 +329,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             items, _, token = await self._async_read_page(None, MUSIC_CHIP)
             self.music = MusicState(tuple(items), dt_util.utcnow(), token)
         assert self.music is not None  # noqa: S101
-        return replace(self.music, items=self._unwatched(self.music.items))
+        return replace(self.music, items=self._on_feed(self.music.items))
 
     async def _async_read_page(
         self, token: str | None, chip: str | None = None
@@ -331,12 +369,47 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
                 data={**self.config_entry.data, CONF_COOKIES: refreshed},
             )
 
-    def _unwatched(self, items: Iterable[FeedItem]) -> tuple[FeedItem, ...]:
-        return tuple(
-            item
-            for item in items
-            if item.kind != "video" or item.id not in self._watched
+    def _on_feed(self, items: Iterable[FeedItem]) -> tuple[FeedItem, ...]:
+        return tuple(item for item in items if item.id not in self._off_feed)
+
+    @callback
+    def _take_off_feed(self, video_ids: Iterable[str]) -> None:
+        self._off_feed.update(video_ids)
+        if self.data is not None:
+            self.async_set_updated_data(
+                replace(self.data, items=self._on_feed(self.data.items))
+            )
+
+    def find_dismissal(self, video_id: str, channel: bool) -> tuple[str, set[str]]:
+        """Return the token that dismisses a tile, and the videos that leave with it.
+
+        Both lists are looked through, as both show tiles with a menu. For the
+        channel, every video of it on them leaves.
+        """
+        items = [
+            *(self.data.items if self.data else ()),
+            *(self.music.items if self.music else ()),
+        ]
+        item = next((i for i in items if i.id == video_id), None)
+        token = item and (item.dismiss_channel if channel else item.dismiss)
+        if item is None or not token:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="no_dismissal",
+                translation_placeholders={"video_id": video_id},
+            )
+        if channel and item.channel:
+            return token, {
+                i.id for i in items if i.kind == "video" and i.channel == item.channel
+            }
+        return token, {video_id}
+
+    async def async_dismiss(self, token: str, video_ids: set[str]) -> None:
+        """Tell YouTube a video or channel is not interesting; drop its videos."""
+        await self._async_account_call(
+            youtube.send_feedback, token, failed="dismiss_failed"
         )
+        self._take_off_feed(video_ids)
 
     @_in_turn
     async def async_mark_watched(self, video_id: str) -> None:
@@ -359,11 +432,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             ) from err
         self._set_signed_in(True)
         self._store_cookies(refreshed)
-        self._watched.add(video_id)
-        if self.data is not None:
-            self.async_set_updated_data(
-                replace(self.data, items=self._unwatched(self.data.items))
-            )
+        self._take_off_feed([video_id])
 
     @_in_turn
     async def async_add_to_watch_later(self, video_id: str) -> None:
@@ -386,7 +455,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             ) from err
         self._set_signed_in(True)
         self._store_cookies(refreshed)
-        if self.data is not None:
+        # A list without the video was not read right: the old one stays.
+        if self.data is not None and any(item.id == video_id for item in items):
             self.async_set_updated_data(replace(self.data, watch_later=tuple(items)))
 
     @callback
@@ -416,6 +486,12 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             left = old.attributes.get("media_content_id") if old else None
             if left and (new is None or new.attributes.get("media_content_id") != left):
                 self._played[left] = dt_util.utcnow()
+                entity = registry.async_get(event.data["entity_id"])
+                panel = entity is not None and entity.platform == DOMAIN
+                if panel and (place := self.place_of(old)) is not None:
+                    self._places[left] = place
+                else:
+                    self._places.pop(left, None)
                 self._save_cache()
             if old is None or old.state not in ("playing", "paused"):
                 return
@@ -480,7 +556,9 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
             since = left - TV_STOP_MARGIN
         if (stopped := self._tv_stop(video_id, since)) is not None:
             return self._tv_place(stopped.attributes, "position", "duration")
-        if item is None or left is not None:
+        if left is not None:
+            return self._places.get(video_id)
+        if item is None:
             return None
         return youtube.start_at(item)
 
@@ -561,7 +639,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         self, video_id: str, after_id: str | None
     ) -> None:
         """Move a Watch Later video after another one, or to the top."""
-        items = await self._async_watch_later_call(
+        items = await self._async_account_call(
             youtube.move_in_watch_later, video_id, after_id
         )
         if self.data is not None:
@@ -570,20 +648,27 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
     async def async_refresh_watch_later(self) -> None:
         """Read Watch Later again (its watched bars), not the home feed."""
         try:
-            items = await self._async_watch_later_call(youtube.fetch_watch_later)
+            items = await self._async_account_call(youtube.fetch_watch_later)
         except HomeAssistantError as err:
             LOGGER.warning("Error reading Watch Later: %s", err)
             return
         for item in items:
             self._played.pop(item.id, None)
+            self._places.pop(item.id, None)
         if self.data is not None:
             self.async_set_updated_data(replace(self.data, watch_later=tuple(items)))
 
     @_in_turn
-    async def _async_watch_later_call(
-        self, func: Callable[..., tuple[Any, str]], *args: Any
+    async def _async_account_call(
+        self,
+        func: Callable[..., tuple[Any, str]],
+        *args: Any,
+        failed: str = "watch_later_failed",
     ) -> Any:
-        """Run a Watch Later call with the account's cookies; keep the new ones."""
+        """Run a call with the account's cookies and keep the new ones.
+
+        failed is the message for an error.
+        """
         try:
             result, refreshed = await self.hass.async_add_executor_job(
                 func, self.cookies, *args
@@ -597,7 +682,7 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         except youtube.YouTubeError as err:
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
-                translation_key="watch_later_failed",
+                translation_key=failed,
                 translation_placeholders={"error": str(err)},
             ) from err
         self._set_signed_in(True)
@@ -669,7 +754,8 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
         """Read the feed again if it's older than max_age, or always if None.
 
         A max_age shorter than the min_refresh option is raised to it, so a
-        card that opens often does not read the feed each time.
+        card that opens often does not read the feed each time. Raises when the
+        read fails; the last lists stay.
         """
         if max_age is not None:
             max_age = max(max_age, self.min_refresh)
@@ -682,6 +768,13 @@ class YouTubeAccountCoordinator(DataUpdateCoordinator[FeedState]):
                 or dt_util.utcnow() - updated_at >= max_age
             ):
                 await self.async_refresh()
+                if not self.last_update_success and self.last_exception:
+                    raise self.last_exception
+
+    async def async_read_old_cache(self) -> None:
+        """Read YouTube after a start from an old cache; a failure shows on the card."""
+        with contextlib.suppress(HomeAssistantError):
+            await self.async_refresh_if_older(timedelta())
 
     async def async_expand(
         self, list_id: str, limit: int
@@ -720,3 +813,8 @@ class YouTubeAccountEntity(CoordinatorEntity[YouTubeAccountCoordinator]):
             translation_key="account",
             entry_type=DeviceEntryType.SERVICE,
         )
+
+    @property
+    def available(self) -> bool:
+        """Stay there with the last read when a newer one fails."""
+        return self.coordinator.data is not None

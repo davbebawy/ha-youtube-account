@@ -23,6 +23,10 @@ play:
             - add
             - replace
           translation_key: enqueue
+    undo_id:
+      example: "my-id-1"
+      selector:
+        text:
 move:
   fields:
     entity_id:
@@ -76,6 +80,32 @@ mark_watched:
       example: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
       selector:
         text:
+    undo_id:
+      example: "my-id-1"
+      selector:
+        text:
+not_interested:
+  fields:
+    video:
+      required: true
+      example: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+      selector:
+        text:
+    channel:
+      default: false
+      selector:
+        boolean:
+    undo_id:
+      example: "my-id-1"
+      selector:
+        text:
+undo:
+  fields:
+    undo_id:
+      required: true
+      example: "my-id-1"
+      selector:
+        text:
 add_to_watch_later:
   fields:
     video:
@@ -108,3 +138,7 @@ remove_from_watch_later:
           min: 1
           max: 100
           unit_of_measurement: "%"
+    undo_id:
+      example: "my-id-1"
+      selector:
+        text:

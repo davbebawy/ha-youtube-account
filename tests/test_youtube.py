@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import json
 import os
 from typing import ClassVar
@@ -242,14 +244,14 @@ def test_fetch_feed_classifies(web) -> None:
         title="This Is Where the Cheap Groceries Are",
         channel="Internet Shaquille",
         duration=511,
-        thumbnail="https://i.ytimg.com/vi/OmmaHKzxtVw/hqdefault.jpg",
+        thumbnail="https://i.ytimg.com/vi/OmmaHKzxtVw/mqdefault.jpg",
         video_id="OmmaHKzxtVw",
         details="1.5M views \u2022 1d ago",
         percent=42,
     )
     assert mix.video_id == "qyUPz6_TciY"
     assert mix.channel == "Shane & Shane, and more"
-    assert mix.thumbnail == "https://i.ytimg.com/vi/qyUPz6_TciY/hqdefault.jpg"
+    assert mix.thumbnail == "https://i.ytimg.com/vi/qyUPz6_TciY/mqdefault.jpg"
     assert mix.as_dict()["url"].endswith("watch?v=qyUPz6_TciY&list=RDqyUPz6_TciY")
     assert playlist.thumbnail == "https://i.ytimg.com/b.jpg"
     assert live.live and live.duration is None
@@ -293,10 +295,60 @@ def test_fetch_feed_page_at_the_end(web) -> None:
     assert more is None
 
 
-def test_fetch_feed_empty_but_signed_in(web) -> None:
-    web.pages[youtube.HOME_URL] = _page({"contents": []})
-    items, _, _ = youtube.fetch_feed(parse_cookies(HEADER), 30)
-    assert items == []
+def test_fetch_feed_without_known_tiles(web) -> None:
+    """YouTube renamed its tiles: an error, not an empty feed."""
+    web.pages[youtube.HOME_URL] = _page({"contents": [{"newTileModel": {}}]})
+    with pytest.raises(youtube.PageChanged):
+        youtube.fetch_feed(parse_cookies(HEADER), 30)
+
+
+def _menu_line(icon: str, token: str) -> dict:
+    sources = [{"clientResource": {"imageName": icon}}]
+    command = {"feedbackEndpoint": {"feedbackToken": token}}
+    return {
+        "listItemViewModel": {
+            "leadingImage": {"sources": sources},
+            "rendererContext": {
+                "commandContext": {"onTap": {"innertubeCommand": command}}
+            },
+        }
+    }
+
+
+def test_feed_item_has_its_menu_tokens(web) -> None:
+    tile = copy.deepcopy(VIDEO_TILE)
+    lines = [
+        _menu_line("SHARE", "s"),
+        _menu_line("HIDE", "h"),
+        _menu_line("REMOVE", "r"),
+    ]
+    tile["lockupViewModel"]["metadata"]["lockupMetadataViewModel"]["menuButton"] = lines
+    web.pages[youtube.HOME_URL] = _page({"contents": [tile]})
+    (item,), _, _ = youtube.fetch_feed(parse_cookies(HEADER), 30)
+    assert (item.dismiss, item.dismiss_channel) == ("h", "r")
+
+
+@pytest.mark.parametrize("processed", [True, False])
+def test_send_feedback(web, processed: bool) -> None:
+    web.pages[youtube.HOME_URL] = _page({})
+    web.answers.append({"feedbackResponses": [{"isProcessed": processed}]})
+    with contextlib.nullcontext() if processed else pytest.raises(youtube.YouTubeError):
+        youtube.send_feedback(parse_cookies(HEADER), "tok")
+    assert web.posts[0][0] == "feedback"
+    assert web.posts[0][1]["feedbackTokens"] == ["tok"]
+
+
+@pytest.mark.parametrize(
+    ("count", "empty"),
+    [("No videos", True), ("0 videos", True), ("12 videos", False), (None, False)],
+)
+def test_watch_later_empty_or_changed(web, count: str | None, empty: bool) -> None:
+    header = {"numVideosText": {"runs": [{"text": count}]}} if count else {}
+    web.pages[youtube.WATCH_LATER_URL] = _page(
+        {"header": {"playlistHeaderRenderer": header}}
+    )
+    with contextlib.nullcontext() if empty else pytest.raises(youtube.PageChanged):
+        assert youtube.fetch_watch_later(parse_cookies(HEADER))[0] == []
 
 
 def test_fetch_feed_signed_out(web) -> None:
@@ -356,7 +408,7 @@ def test_fetch_watch_later(web) -> None:
         "percent": 100,
         "start": None,
         "details": "117K views \u2022 3w ago",
-        "thumbnail": f"https://i.ytimg.com/vi/{A}/hqdefault.jpg",
+        "thumbnail": f"https://i.ytimg.com/vi/{A}/mqdefault.jpg",
         "url": f"https://www.youtube.com/watch?v={A}",
     }
     assert refreshed.endswith("# refreshed\n")
@@ -486,10 +538,17 @@ def test_remove_from_watch_later_refused(web) -> None:
 
 
 def test_remove_nothing_listed_sends_nothing(web) -> None:
-    web.pages[youtube.WATCH_LATER_URL] = _page({"contents": []})
+    count = {"numVideosText": {"runs": [{"text": "No videos"}]}}
+    web.pages[youtube.WATCH_LATER_URL] = _page(
+        {"header": {"playlistHeaderRenderer": count}}
+    )
     removed, _ = youtube.remove_from_watch_later(parse_cookies(HEADER), [A])
     assert removed == []
     assert web.posts == []
+    # A page that cannot be read is no success.
+    web.pages[youtube.WATCH_LATER_URL] = _page({"contents": []})
+    with pytest.raises(youtube.PageChanged):
+        youtube.remove_from_watch_later(parse_cookies(HEADER), [A])
 
 
 def _run_mark(warnings: list[str]) -> tuple[str, dict]:

@@ -178,7 +178,7 @@ async def _async_move(
         if from_panel is None and state.state != "paused":
             await play(await _async_stopped_place(hass, state, call))
             return
-        await play(_place(hass, state))
+        await play(place_now(hass, state))
         if state.state != "paused":
             await _async_try(call, "media_pause", source_id)
 
@@ -205,7 +205,7 @@ async def _async_hand_over(
         sent = True
         # Only playing: paused can be the same video from before the move, and
         # a video that never loads stays at buffering.
-        if not await _async_shows(hass, target, video, "playing", TAKE_WAIT):
+        if not await async_shows(hass, target, video, "playing", TAKE_WAIT):
             raise HomeAssistantError(
                 translation_domain=DOMAIN,
                 translation_key="not_taken",
@@ -250,13 +250,13 @@ async def _async_stopped_place(hass: HomeAssistant, state: State, call: Call) ->
     A TV can play at 2x and report 1x, so its place is a guess until it stops
     and says where.
     """
-    place = _place(hass, state)
+    place = place_now(hass, state)
     if (
         await _async_try(call, "media_pause", state.entity_id)
         # No position while playing is an ad: the pause would report the ad's.
         and state.attributes.get("media_position")
         and (
-            stopped := await _async_shows(
+            stopped := await async_shows(
                 hass,
                 state.entity_id,
                 state.attributes["media_content_id"],
@@ -268,11 +268,11 @@ async def _async_stopped_place(hass: HomeAssistant, state: State, call: Call) ->
         and stopped.attributes.get("media_duration")
         == state.attributes.get("media_duration")
     ):
-        return _place(hass, stopped)
+        return place_now(hass, stopped)
     return place
 
 
-async def _async_shows(
+async def async_shows(
     hass: HomeAssistant,
     entity_id: str,
     video: str,
@@ -310,7 +310,7 @@ async def _async_shows(
         unsub()
 
 
-def _place(hass: HomeAssistant, state: State) -> int:
+def place_now(hass: HomeAssistant, state: State) -> int:
     """Return the second to go on from: exactly there, near the end too.
 
     During an ad a TV gives no position; its last watched sensor kept it.

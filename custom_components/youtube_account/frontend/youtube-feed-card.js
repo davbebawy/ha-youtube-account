@@ -70,12 +70,16 @@ const APP_FRONT_MS = 3 * 60 * 1000;
 const VOLUME_SETTLE_MS = 3000;
 // How long after a seek a report from before it can still come in.
 const SEEK_SETTLE_MS = 4000;
+// How long a message offers Undo: a change to the account waits as long in Home
+// Assistant (undo.py), a replaced video is kept there for longer.
+const UNDO_MS = 5000;
+const UNDO_PLAY_MS = 10000;
 // The level for an unmute when the one before it is not known.
 const UNMUTE_LEVEL = 20;
 // Home Assistant's MediaPlayerEntityFeature bits.
 const FEATURE = { seek: 2, mute: 8, previous: 16, next: 32, stop: 4096, shuffle: 32768, repeat: 262144, group: 524288 };
 // Overlay actions that go to the YouTube account, not the TV: they hold no buttons.
-const ACCOUNT_ACTS = new Set(["save", "remove", "watched"]);
+const ACCOUNT_ACTS = new Set(["save", "remove", "watched", "dismiss"]);
 // Actions that take their tile off the list, so another slides under the pointer.
 const LEAVE_ACTS = new Set([...ACCOUNT_ACTS, "next", "add"]);
 // Card widths: the feed turns into a grid, then gains a side column.
@@ -117,6 +121,9 @@ const clock = (seconds) => {
   const r = String(s % 60).padStart(2, "0");
   return h ? `${h}:${String(m).padStart(2, "0")}:${r}` : `${m}:${r}`;
 };
+
+// What a failed call says: an error, or Home Assistant's own answer, which holds one.
+const errText = (err) => err?.message || err?.error?.message || err?.body?.message || String(err);
 
 const ago = (iso) => {
   if (!iso) return "";
@@ -166,6 +173,7 @@ const ICON = {
   later: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
   remove: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
   watched: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><path d="M8.5 12l2.5 2.5 4.5-5"/></svg>',
+  dismiss: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M5.7 5.7l12.6 12.6"/></svg>',
   settings: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 6h9M19 6h1M4 12h3M13 12h7M4 18h11M21 18h-1"/><circle cx="16" cy="6" r="2.5"/><circle cx="10" cy="12" r="2.5"/><circle cx="18" cy="18" r="2.5"/></svg>',
   drag: '<svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true"><circle cx="9" cy="6" r="1.6"/><circle cx="15" cy="6" r="1.6"/><circle cx="9" cy="12" r="1.6"/><circle cx="15" cy="12" r="1.6"/><circle cx="9" cy="18" r="1.6"/><circle cx="15" cy="18" r="1.6"/></svg>',
   refresh: '<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>',
@@ -198,7 +206,8 @@ class YouTubeFeedCard extends HTMLElement {
     this._upNext = null; // { key, text } of the music player shown
     this._np = {}; // Now playing clock per player: see _anchor
     this._queue = null; // { id, items } of the target player's queue list
-    this._gone = new Set(); // queued, saved or marked watched on this visit: off home at once
+    this._gone = new Set(); // queued, saved, dismissed or marked watched on this visit: off home at once
+    this._leaving = new Set(); // those of them whose call still runs
     this._removed = new Map(); // video id to whether its removal from Watch Later was answered
     for (const el of this._allNpCards()) el.remove();
     this._npCards = new Map(); // player ("" for all) to its built cards: see _mountNpCards
@@ -241,8 +250,12 @@ class YouTubeFeedCard extends HTMLElement {
     this._observer.observe(this);
     // The Now playing clock runs here, in place; HA's reports only correct it.
     this._tick = setInterval(() => this._tickNp(), 1000);
-    // A pop-up re-attaches the card each time it opens: read the feed again if it's old.
+    // A pop-up re-attaches the card each time it opens, and that is a new visit: read
+    // the feed again if it's old, follow what plays, and show again what left home.
     this._refreshed = false;
+    this._choice = this._musicChoice = null;
+    this._gone = new Set(this._leaving);
+    if (this._hass && this.shadowRoot?.querySelector(".feed")) this._render();
     if (this._search?.busy && this._hass) this._find(this._search.text); // closed while it searched
     this._listenReady();
     this._checkCovers();
@@ -301,19 +314,22 @@ class YouTubeFeedCard extends HTMLElement {
     return ["youtube", ...(this._hass?.services?.youtube_account?.music_feed ? ["ytmusic"] : []), ...(music ? ["music"] : [])];
   }
 
-  // The media players of these integrations. Home Assistant gives a new entity
-  // list only when one is added, removed or changed, so that is when it is read.
-  _playerIds(...platforms) {
+  // An answer from the list of all entities. Home Assistant gives a new list only
+  // when one is added, removed or changed, so each answer is looked up once per list.
+  _fromEntities(key, look) {
     const entities = this._hass?.entities || {};
     if (this._idsOf !== entities) {
       this._idsOf = entities;
       this._ids = new Map();
     }
-    const key = platforms.join();
-    if (!this._ids.has(key)) {
-      this._ids.set(key, Object.keys(entities).filter((id) => id.startsWith("media_player.") && platforms.includes(entities[id].platform)).sort());
-    }
+    if (!this._ids.has(key)) this._ids.set(key, look(entities));
     return this._ids.get(key);
+  }
+
+  // The media players of these integrations.
+  _playerIds(...platforms) {
+    return this._fromEntities(platforms.join(), (entities) => Object.keys(entities)
+      .filter((id) => id.startsWith("media_player.") && platforms.includes(entities[id].platform)).sort());
   }
 
   get _source() {
@@ -358,7 +374,7 @@ class YouTubeFeedCard extends HTMLElement {
     try {
       this._songs = { ...(await this._ask("youtube_account", "music_feed", data)), busy: false };
     } catch (err) {
-      this._songs = { ...this._songs, busy: false, error: err.message || "Could not read YouTube Music" };
+      this._songs = { ...this._songs, busy: false, error: errText(err) };
     }
     this._render();
   }
@@ -406,7 +422,7 @@ class YouTubeFeedCard extends HTMLElement {
       const { items } = await this._ask("music_assistant", "get_library", { config_entry_id, media_type: type, limit: LIBRARY_MAX, order_by: "name" });
       this._library.set(type, { items: (items || []).map((i) => this._song(i)), at: Date.now() });
     } catch (err) {
-      this._library.set(type, { ...had, busy: false, error: err.message || "Could not read Music Assistant" });
+      this._library.set(type, { ...had, busy: false, error: errText(err) });
     }
     this._render();
   }
@@ -439,7 +455,7 @@ class YouTubeFeedCard extends HTMLElement {
       const answer = await this._ask("music_assistant", "search", { config_entry_id, name: text, limit: SEARCH_MAX });
       found = Object.values(FOUND_IN).flatMap((key) => answer[key] || []).map((i) => this._song(i));
     } catch (err) {
-      error = err.message || "Could not search";
+      error = errText(err);
     }
     if (this._search.text !== text) return;
     this._search = { text, found, error, busy: false };
@@ -668,7 +684,7 @@ class YouTubeFeedCard extends HTMLElement {
       await this._hass.callService(...v.call(value));
       setTimeout(drop, VOLUME_SETTLE_MS);
     } catch (err) {
-      if (this._volumes.get(id) === set) this._showToast(err.message || `Volume not set on ${this._playerName(player)}`, true);
+      if (this._volumes.get(id) === set) this._showToast(errText(err), true);
       drop();
     }
   }
@@ -915,26 +931,24 @@ class YouTubeFeedCard extends HTMLElement {
   // The last watched sensor belongs to YouTube on TV (resume is a TV action).
   _sessionId() {
     if (this._config.session) return this._config.session;
-    const entities = this._hass?.entities || {};
-    const found = Object.keys(entities).find(
+    return this._fromEntities("session", (entities) => Object.keys(entities).find(
       (id) =>
         id.startsWith("sensor.") &&
         entities[id].platform === "youtube_on_tv" &&
         (entities[id].translation_key === "last_session" || id.endsWith("_last_watched")),
-    );
-    return found || DEFAULT_SESSION;
+    )) || DEFAULT_SESSION;
   }
 
   // The queue of a player: YouTube on TV's to-do list on the same device.
   _queueId(player) {
     if (!player || this._isMusic(player)) return null;
     if (player.queue) return player.queue;
-    const entities = this._hass?.entities || {};
-    const device = entities[player.entity]?.device_id;
-    const found = device && Object.keys(entities).find(
-      (id) => id.startsWith("todo.") && entities[id].platform === "youtube_on_tv" && entities[id].device_id === device,
-    );
-    return found || `todo.${player.entity.split(".")[1]}_queue`;
+    return this._fromEntities(`queue of ${player.entity}`, (entities) => {
+      const device = entities[player.entity]?.device_id;
+      return device && Object.keys(entities).find(
+        (id) => id.startsWith("todo.") && entities[id].platform === "youtube_on_tv" && entities[id].device_id === device,
+      );
+    }) || `todo.${player.entity.split(".")[1]}_queue`;
   }
 
   // Follow the target player's queue list; its items come by subscription,
@@ -1072,23 +1086,24 @@ class YouTubeFeedCard extends HTMLElement {
     if (!this._hass || this._refreshed || !this.isConnected) return;
     this._refreshed = true;
     this._hass
-      .callService("youtube_account", "refresh_feed", { max_age: this._config.max_age })
-      .catch((err) => this._showToast(err.message || "Could not read the feed", true));
+      .callService("youtube_account", "refresh_feed", { max_age: this._config.max_age }, undefined, false)
+      .catch(() => {}); // the header says so
     this._readSource();
   }
 
   // Actions
 
   // A call greys out only the buttons of its own scope: a slow TV wake does
-  // not hold Refresh. Scope null holds none.
-  async _call(domain, service, data, done, scope = domain === "youtube_account" ? "account" : "player") {
+  // not hold Refresh. Scope null holds none. acts: see _showToast.
+  async _call(domain, service, data, done, scope = domain === "youtube_account" ? "account" : "player", acts = []) {
     const run = async () => {
       try {
-        await this._hass.callService(domain, service, data);
-        if (done) this._showToast(done);
+        // Without Home Assistant's own message: the card shows one.
+        await this._hass.callService(domain, service, data, undefined, false);
+        if (done) this._showToast(done, false, acts, UNDO_PLAY_MS);
         return true;
       } catch (err) {
-        this._showToast(err.message || String(err), true);
+        this._showToast(errText(err), true);
         return false;
       }
     };
@@ -1139,7 +1154,7 @@ class YouTubeFeedCard extends HTMLElement {
       this._showToast(value ? `Reads again at most every ${value} min` : "Reads every time the feed opens");
     } catch (err) {
       if (flow?.flow_id) this._hass.callApi("DELETE", `config/config_entries/options/flow/${flow.flow_id}`).catch(() => {});
-      this._settings = { value, saving: false, error: err.body?.message || err.message || String(err) };
+      this._settings = { value, saving: false, error: errText(err) };
       this._renderSettings();
     }
   }
@@ -1165,15 +1180,51 @@ class YouTubeFeedCard extends HTMLElement {
     if (!target) return this._showToast("No YouTube on TV player found", true);
     this._picked = null;
     const call = () => this._send(target, enqueue === "play", () =>
-      this._call(
-        "youtube_account",
-        "play",
-        { entity_id: target.entity, media: mediaId, enqueue },
-        `${label} on ${this._playerName(target)}`,
-        "player", // waits for the TV, so it must not block Save to Watch Later
-      ));
-    if (leaves) this._leaveHome(leaves, call);
+      this._play(target, mediaId, enqueue, `${label} on ${this._playerName(target)}`));
+    if (leaves) this._leaveHome([leaves], call);
     else call();
+  }
+
+  // Scope player: it waits for the TV, so it must not block Save to Watch Later.
+  // A Play that takes an open video's place can be taken back.
+  _play(target, media, enqueue, done) {
+    const undo = enqueue === "play" && this._inUse(target) ? this._undoId() : null;
+    return this._call(
+      "youtube_account",
+      "play",
+      { entity_id: target.entity, media, enqueue, ...(undo ? { undo_id: undo } : {}) },
+      done,
+      "player",
+      undo ? [["Undo", () => this._call("youtube_account", "undo", { undo_id: undo }, "Back to the video before", "player")]] : [],
+    );
+  }
+
+  _undoId() {
+    return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  }
+
+  // A change to the account that Home Assistant holds while the message offers
+  // Undo. Answers whether it was made. more(undo) gives other buttons beside it.
+  async _undoable(service, data, text, more = () => []) {
+    const undo_id = this._undoId();
+    let undone = null;
+    const undo = () => (undone = this._call("youtube_account", "undo", { undo_id }, null, null));
+    this._showToast(text, false, [...more(undo), ["Undo", undo]], UNDO_MS);
+    const made = await this._call("youtube_account", service, { ...data, undo_id }, null, null);
+    return made && !(await undone);
+  }
+
+  // Not interested in a video, and from its message in the whole channel.
+  _dismiss(id) {
+    const item = this._items().find((i) => i.id === id);
+    if (!item) return;
+    const channel = this._items().filter((i) => i.id === id || (i.kind === "video" && item.channel && i.channel === item.channel)).map((i) => i.id);
+    const gone = this._leaveHome([id], () => this._undoable("not_interested", { video: id }, "Not interested in this video", (undo) => (item.dismiss_channel ? [["Not this channel", async () => {
+      // The channel takes the video's place, so one Undo takes back all of it.
+      if (!(await undo())) return;
+      await gone;
+      this._leaveHome(channel, () => this._undoable("not_interested", { video: id, channel: true }, `No more from ${item.channel || "this channel"}`));
+    }]] : [])));
   }
 
   // Opens YouTube when needed, then sends. The player buttons are held from the
@@ -1197,30 +1248,30 @@ class YouTubeFeedCard extends HTMLElement {
     const target = this._targetPlayer();
     if (!target) return this._showToast("No YouTube on TV player found", true);
     this._picked = null;
-    await this._send(target, true, () => this._call(
-      "youtube_account",
-      "play",
-      { entity_id: target.entity, media: ids.join(","), enqueue: "play" },
-      `Playing, ${ids.length - 1} more from Watch Later queued on ${this._playerName(target)}`,
-      "player",
-    ));
+    await this._send(target, true, () =>
+      this._play(target, ids.join(","), "play", `Playing, ${ids.length - 1} more from Watch Later queued on ${this._playerName(target)}`));
   }
 
-  // Take an item off home now; put it back when the call fails.
-  async _leaveHome(id, call) {
-    this._gone.add(id);
-    this._render();
-    if (!(await call())) {
-      this._gone.delete(id);
-      this._render();
+  // Take items off home now; put them back when the call fails or is undone.
+  async _leaveHome(ids, call) {
+    for (const id of ids) {
+      this._gone.add(id);
+      this._leaving.add(id);
     }
+    this._render();
+    const ok = await call();
+    for (const id of ids) {
+      this._leaving.delete(id);
+      if (!ok) this._gone.delete(id);
+    }
+    if (!ok) this._render();
   }
 
-  // Take videos off the Watch Later list now; put them back when the call fails.
+  // Take videos off the Watch Later list now; put them back when the call fails or is undone.
   async _leaveLater(ids, done) {
     for (const id of ids) this._removed.set(id, false);
     this._render();
-    const ok = await this._call("youtube_account", "remove_from_watch_later", { videos: ids }, done, null);
+    const ok = await this._undoable("remove_from_watch_later", { videos: ids }, done);
     for (const id of ids) {
       if (ok) this._removed.set(id, true);
       else this._removed.delete(id);
@@ -1350,7 +1401,7 @@ class YouTubeFeedCard extends HTMLElement {
         await this._hass.callWS({ type: "todo/item/move", entity_id: queueId, uid: id, ...(prev ? { previous_uid: prev } : {}) });
         this._showToast("Moved in the queue");
       } catch (err) {
-        this._showToast(err.message || String(err), true);
+        this._showToast(errText(err), true);
         this._setQueue({ id: queueId, items });
         this._renderLive();
       }
@@ -1370,21 +1421,24 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   // An error stays its full time: the next call's "done" does not cover it.
-  _showToast(text, error = false) {
-    if (this._toast && this._toastError && !error) return;
+  // acts: buttons in the message, each [label, what it does]; they close it.
+  _showToast(text, error = false, acts = [], ms = 3500) {
+    // A plain message does not cover an error, nor the buttons of an undo.
+    if (this._toast && (this._toastError || this._toastActs.length) && !error && !acts.length) return;
     this._toast = text;
     this._toastError = error;
+    this._toastActs = acts;
     clearTimeout(this._toastTimer);
     this._toastTimer = setTimeout(() => {
       this._toast = null;
       this._renderToast();
-    }, 3500);
+    }, acts.length ? ms : 3500);
     this._renderToast();
   }
 
   _renderToast() {
     // Also in the list of players, which covers the card's own.
-    for (const slot of this.shadowRoot?.querySelectorAll(".toast-slot") || []) slot.innerHTML = this._toast ? `<div class="toast" role="status">${esc(this._toast)}</div>` : "";
+    for (const slot of this.shadowRoot?.querySelectorAll(".toast-slot") || []) slot.innerHTML = this._toast ? `<div class="toast" role="status"><span>${esc(this._toast)}</span>${this._toastActs.map(([label], n) => `<button data-act="toast" data-n="${n}">${esc(label)}</button>`).join("")}</div>` : "";
   }
 
   // Show or hide one item's action icons without redrawing the list.
@@ -1437,6 +1491,13 @@ class YouTubeFeedCard extends HTMLElement {
     const item = items.find((i) => i.id === id);
     const player = this._players().find((p) => p.entity === el.dataset.player);
     switch (act) {
+      case "toast": {
+        const run = this._toastActs[el.dataset.n][1];
+        this._toast = null;
+        this._renderToast();
+        run();
+        break;
+      }
       case "playpause": {
         const on = this._state(el.dataset.player)?.state !== "paused";
         this._call("media_player", on ? "media_pause" : "media_play", { entity_id: el.dataset.player }, null, null);
@@ -1586,7 +1647,11 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "watched":
         this._pick(null);
-        this._leaveHome(id, () => this._call("youtube_account", "mark_watched", { video: id }, "Marked watched", null));
+        this._leaveHome([id], () => this._undoable("mark_watched", { video: id }, "Marked watched"));
+        break;
+      case "dismiss":
+        this._dismiss(id);
+        this._pick(null);
         break;
       case "pick":
         this._pick(this._picked === id ? null : id);
@@ -1596,7 +1661,7 @@ class YouTubeFeedCard extends HTMLElement {
         break;
       case "save":
         this._pick(null);
-        this._leaveHome(id, () => this._call("youtube_account", "add_to_watch_later", { video: id }, "Saved to Watch Later", null));
+        this._leaveHome([id], () => this._call("youtube_account", "add_to_watch_later", { video: id }, "Saved to Watch Later", null));
         break;
       case "resume":
         if (this._isPanel(player)) this._playMedia(this._state(this._sessionId())?.attributes?.video_id, "play", "Resuming");
@@ -1681,10 +1746,15 @@ class YouTubeFeedCard extends HTMLElement {
   }
 
   // Home leaves out what has a place of its own: Watch Later, the queue, and
-  // what was queued, saved or marked watched on this visit.
+  // what was queued, saved, dismissed or marked watched on this visit.
   _offHome() {
     const later = (this._state(this._watchLaterId())?.attributes?.items || []).map((i) => i.id);
     return new Set([...later, ...this._queueVideos(), ...this._gone]);
+  }
+
+  // Watched as far as Clean up asks for: off Home. Never music, which is played again.
+  _isWatched(i) {
+    return i.kind === "video" && !i.music && i.percent >= this._config.clean_percent;
   }
 
   _finished() {
@@ -2114,8 +2184,9 @@ class YouTubeFeedCard extends HTMLElement {
     }
     const signedIn = this._state("binary_sensor.youtube_account_signed_in")?.state !== "off";
     const mins = this._minRefresh(feed);
-    const status = feed.state === "unavailable"
-      ? "Could not read the feed. Try Refresh."
+    const unread = feed.state === "unavailable" || feed.attributes.read_failed;
+    const status = unread
+      ? `Could not read YouTube. ${feed.attributes.updated_at ? `This is the list from ${ago(feed.attributes.updated_at)}.` : "Try Refresh."}`
       : `Updated ${ago(feed.attributes.updated_at)}${mins ? `. Reads again when opened ${mins} min after that, or on Refresh.` : ""}`;
     const settings = this._hass.user?.is_admin
       ? `<button class="icon" data-act="settings" aria-label="Feed settings" aria-expanded="${!!this._settings}" data-tip="Feed settings: minimum time between reads">${ICON.settings}</button>`
@@ -2123,7 +2194,7 @@ class YouTubeFeedCard extends HTMLElement {
     return `<div class="head">
       <div class="titles">
         <div class="title">Home feed</div>
-        <div class="sub">${signedIn ? esc(status) : '<span class="warn">Signed out. Settings &gt; Repairs &gt; sign in again.</span>'}</div>
+        <div class="sub">${signedIn ? (unread ? `<span class="warn">${esc(status)}</span>` : esc(status)) : '<span class="warn">Signed out. Settings &gt; Repairs &gt; sign in again.</span>'}</div>
       </div>
       ${settings}
       <button class="icon" data-act="refresh" aria-label="Refresh feed" data-tip="Read the feed now" ${this._busyAttr("account")}>${ICON.refresh}</button>
@@ -2148,9 +2219,11 @@ class YouTubeFeedCard extends HTMLElement {
     const shorts = this._source === "youtube" && feed.attributes.shorts_hidden;
     const later = this._filter === "later";
     const count = this._laterItems().length;
+    const watched = this._source === "youtube" ? (feed.attributes.items || []).filter((i) => this._isWatched(i)).length : 0;
+    const hidden = [shorts && `${shorts} Shorts`, watched && `${watched} watched`].filter(Boolean).join(", ");
     const name = (key, label) => (key === "later" && count ? `${label} ${count}` : label);
     return `<div class="chips">${this._filterList().map(([key, label]) => `<button class="chip ${this._filter === key ? "on" : ""}" data-act="filter" data-filter="${key}">${name(key, label)}</button>`).join("")}
-      ${shorts && !later ? `<span class="muted">${shorts} Shorts hidden</span>` : ""}</div>
+      ${hidden && !later ? `<span class="muted">${hidden} hidden</span>` : ""}</div>
       ${later ? this._cleanBar() : ""}`;
   }
 
@@ -2183,7 +2256,8 @@ class YouTubeFeedCard extends HTMLElement {
     const apart = !songs && !later && this._sources().includes("ytmusic");
     const items = this._items()
       .filter((i) => later || this._filter === "all" || i.kind === this._filter)
-      .filter((i) => !off.has(i.id) && !(apart && (i.music || i.kind === "mix")));
+      .filter((i) => !off.has(i.id) && !(apart && (i.music || i.kind === "mix")))
+      .filter((i) => later || songs || !this._isWatched(i));
     const more = !later && (songs ? this._songs.more : this._state(this._config.feed || DEFAULT_FEED)?.attributes?.more)
       ? [{ key: "more", html: `<button class="act more" data-act="more" ${this._busyAttr("account")}>More videos</button>` }]
       : [];
@@ -2269,6 +2343,7 @@ class YouTubeFeedCard extends HTMLElement {
           ? btn("remove", ICON.remove, "Remove from Watch Later")
           : btn("save", ICON.later, "Save to Watch Later"),
         i.later ? "" : btn("watched", ICON.watched, "Mark watched"),
+        i.dismiss ? btn("dismiss", ICON.dismiss, "Not interested") : "",
       ];
     } else {
       const mix = i.kind === "mix";
@@ -2281,7 +2356,7 @@ class YouTubeFeedCard extends HTMLElement {
     }
     buttons = buttons.filter(Boolean);
     // One row when the tile is wide enough, else two even rows (CSS).
-    return `<div class="ov ${buttons.length <= 4 ? "few" : ""}" data-act="unpick" style="--n:${buttons.length};--half:${Math.ceil(buttons.length / 2)}">${buttons.join("")}</div>`;
+    return `<div class="ov ${buttons.length <= 4 ? "few" : buttons.length > 6 ? "many" : ""}" data-act="unpick" style="--n:${buttons.length};--half:${Math.ceil(buttons.length / 2)}">${buttons.join("")}</div>`;
   }
 
   _continue() {
@@ -2550,7 +2625,8 @@ class YouTubeFeedCard extends HTMLElement {
       .ov { --cols: var(--half); position: absolute; z-index: 2; inset: 0; border-radius: 16px; background: rgba(0,0,0,.72); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); display: grid; grid-template-columns: repeat(var(--cols), auto); align-content: center; justify-content: center; gap: 10px; padding: 6px; animation: ov-in .12s ease-out; }
       .grid .ov { bottom: auto; aspect-ratio: 16 / 9; border-radius: 10px; gap: 6px; }
       .ov.few { --cols: var(--n); }
-      @container (min-width: 270px) { .ov { --cols: var(--n); } }
+      @container (min-width: 270px) { .ov:not(.many) { --cols: var(--n); } }
+      @container (min-width: 320px) { .ov.many { --cols: var(--n); gap: 6px; } .ov.many .ov-btn { width: 38px; height: 38px; } }
       [data-tip] { position: relative; }
       [data-tip]:hover::after, [data-tip]:focus-visible::after { content: attr(data-tip); position: absolute; z-index: 5; bottom: calc(100% + 6px); left: 50%; transform: translateX(-50%); padding: 4px 8px; border-radius: 6px; background: rgba(0,0,0,.92); color: #fff; font-size: 12px; font-weight: 500; line-height: 1.3; white-space: nowrap; pointer-events: none; }
       .head [data-tip]:hover::after, .head [data-tip]:focus-visible::after { bottom: auto; top: calc(100% + 6px); left: auto; right: 0; transform: none; }
@@ -2599,7 +2675,8 @@ class YouTubeFeedCard extends HTMLElement {
       .q-meta { min-width: 0; }
       .q-name { font-size: 13px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
       .q-btn { width: 36px; height: 36px; border: 0; border-radius: 18px; background: transparent; color: var(--yt-muted); display: flex; align-items: center; justify-content: center; cursor: pointer; }
-      .toast { position: fixed; z-index: 12; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px); background: var(--primary-text-color); color: var(--card-background-color, #000); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.4); }
+      .toast { position: fixed; z-index: 12; left: 50%; bottom: 16px; transform: translateX(-50%); max-width: calc(100% - 32px); background: var(--primary-text-color); color: var(--card-background-color, #000); padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 4px 16px rgba(0,0,0,.4); display: flex; align-items: center; gap: 4px; width: max-content; }
+      .toast button { flex: none; min-height: 40px; margin: -10px -8px -10px 4px; padding: 0 8px; border: 0; background: none; color: inherit; font: inherit; font-weight: 700; text-decoration: underline; cursor: pointer; }
       .narrow .layout { display: block; }
       .thumb.cover { aspect-ratio: 1; display: flex; align-items: center; justify-content: center; color: var(--yt-muted); }
       .feed.songs.grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }

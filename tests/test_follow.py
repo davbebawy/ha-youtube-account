@@ -162,7 +162,7 @@ async def test_a_failed_setup_keeps_following(
     assert await hass.config_entries.async_unload(init_account.entry_id)
     freezer.tick(timedelta(days=1))
     works, mock_fetch.side_effect = mock_fetch.side_effect, youtube.YouTubeError("x")
-    assert not await hass.config_entries.async_setup(init_account.entry_id)
+    assert await hass.config_entries.async_setup(init_account.entry_id)
     mock_fetch.side_effect = works
     assert await hass.config_entries.async_reload(init_account.entry_id)
     await hass.async_block_till_done()

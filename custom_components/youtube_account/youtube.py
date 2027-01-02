@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 HOME_URL = "https://www.youtube.com/"
-THUMBNAIL_URL = "https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+THUMBNAIL_URL = "https://i.ytimg.com/vi/{video_id}/mqdefault.jpg"
 WATCH_URL = "https://www.youtube.com/watch?v={video_id}"
 
 # yt-dlp counts an account as signed in when LOGIN_INFO and one of these are
@@ -61,6 +61,10 @@ class SignedOut(YouTubeError):
     """YouTube no longer accepts the account's cookies."""
 
 
+class PageChanged(YouTubeError):
+    """A page was read but holds nothing this code knows: YouTube changed it."""
+
+
 # Watched past this, a video counts as finished and plays from its start.
 FINISHED_PERCENT = 95
 
@@ -90,6 +94,9 @@ class FeedItem:
     start: int | None = None
     # YouTube's own music mark on the tile. A fresh upload can lack it.
     music: bool = False
+    # What the tile's menu sends for "Not interested" and "Don't recommend channel".
+    dismiss: str | None = None
+    dismiss_channel: str | None = None
 
     @property
     def url(self) -> str:
@@ -99,8 +106,13 @@ class FeedItem:
         return list_url(self.id, self.video_id)
 
     def as_dict(self) -> dict[str, Any]:
-        """Return the item for a state attribute."""
-        return {**asdict(self), "url": self.url}
+        """Return the item for a state attribute: whether it has tokens, not them."""
+        return {
+            **asdict(self),
+            "url": self.url,
+            "dismiss": bool(self.dismiss),
+            "dismiss_channel": bool(self.dismiss_channel),
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,6 +271,8 @@ def fetch_feed_page(
                 tokens.clear()
                 page = web.post(cfg, "browse", {"continuation": next_token})
                 shorts += _collect_feed(page, items, tokens)
+            if token is None and not items:
+                raise PageChanged("home page has no videos this version can read")
         with open(path, encoding="utf-8") as file:
             refreshed = file.read()
     seen: set[str] = set()
@@ -317,6 +331,33 @@ def mark_watched(cookies: str, video_id: str) -> str:
     return refreshed
 
 
+def send_feedback(cookies: str, token: str) -> tuple[None, str]:
+    """Send a tile's "Not interested" or "Don't recommend channel".
+
+    Returns nothing and the cookies as YouTube left them.
+    """
+    with _cookie_file(cookies) as path:
+        with _Web(path) as web:
+            cfg = _ytcfg(web.get(HOME_URL))
+            if not cfg.get("LOGGED_IN"):
+                raise SignedOut
+            answer = web.post(
+                cfg,
+                "feedback",
+                {
+                    "feedbackTokens": [token],
+                    "isFeedbackTokenUnencrypted": False,
+                    "shouldMerge": False,
+                },
+            )
+            responses = answer.get("feedbackResponses") or []
+            if not responses or not all(r.get("isProcessed") for r in responses):
+                raise YouTubeError("YouTube did not take the feedback")
+        with open(path, encoding="utf-8") as file:
+            refreshed = file.read()
+    return None, refreshed
+
+
 def fetch_watch_later(cookies: str) -> tuple[list[WatchLaterItem], str]:
     """Read Watch Later with each video's watched percent.
 
@@ -326,7 +367,7 @@ def fetch_watch_later(cookies: str) -> tuple[list[WatchLaterItem], str]:
     """
     with _cookie_file(cookies) as path:
         with _Web(path) as web:
-            items, _ = _read_watch_later(web)
+            items, _ = _read_watch_later(web, must_show=True)
         with open(path, encoding="utf-8") as file:
             refreshed = file.read()
     return items, refreshed
@@ -342,7 +383,7 @@ def remove_from_watch_later(
     """
     with _cookie_file(cookies) as path:
         with _Web(path) as web:
-            items, cfg = _read_watch_later(web)
+            items, cfg = _read_watch_later(web, must_show=True)
             set_ids = {item.id: item.set_id for item in items if item.set_id}
             wanted = [vid for vid in dict.fromkeys(video_ids) if vid in set_ids]
             for start in range(0, len(wanted), _REMOVE_CHUNK):
@@ -412,7 +453,7 @@ def move_in_watch_later(
     """
     with _cookie_file(cookies) as path:
         with _Web(path) as web:
-            items, cfg = _read_watch_later(web)
+            items, cfg = _read_watch_later(web, must_show=True)
             set_ids = {item.id: item.set_id for item in items if item.set_id}
             for vid in (video_id, after_id):
                 if vid is not None and vid not in set_ids:
@@ -435,7 +476,7 @@ def move_in_watch_later(
                     raise YouTubeError(
                         f"Watch Later move answered {answer.get('status')}"
                     )
-                items, _ = _read_watch_later(web)
+                items, _ = _read_watch_later(web, must_show=True)
         with open(path, encoding="utf-8") as file:
             refreshed = file.read()
     return items, refreshed
@@ -449,7 +490,10 @@ def _move_after(set_id: str, predecessor: str) -> dict[str, str]:
     }
 
 
-def _read_watch_later(web: _Web) -> tuple[list[WatchLaterItem], dict[str, Any]]:
+def _read_watch_later(
+    web: _Web, must_show: bool = False
+) -> tuple[list[WatchLaterItem], dict[str, Any]]:
+    """Read the list page. must_show: no videos on it needs the page to say so."""
     html = web.get(WATCH_LATER_URL)
     cfg = _ytcfg(html)
     if not cfg.get("LOGGED_IN"):
@@ -468,7 +512,16 @@ def _read_watch_later(web: _Web) -> tuple[list[WatchLaterItem], dict[str, Any]]:
         _collect_watch_later(
             web.post(cfg, "browse", {"continuation": token}), items, tokens
         )
+    if must_show and not items and not _says_empty(data):
+        raise PageChanged("Watch Later has no videos this version can read")
     return items, cfg
+
+
+def _says_empty(data: dict[str, Any]) -> bool:
+    """Return whether the playlist page's own count is "No videos" or 0."""
+    header = (data.get("header") or {}).get("playlistHeaderRenderer") or {}
+    count = _text(header.get("numVideosText"))
+    return count is not None and not re.search(r"[1-9]", count)
 
 
 def _collect_watch_later(
@@ -667,6 +720,29 @@ def _collect_feed(node: Any, items: list[FeedItem], tokens: list[str]) -> int:
     return sum(_collect_feed(child, items, tokens) for child in node.values())
 
 
+def _menu_token(node: Any, icon: str) -> str | None:
+    """Return the feedback token of the tile's menu line with this icon."""
+    if isinstance(node, list):
+        return next((t for c in node if (t := _menu_token(c, icon))), None)
+    if not isinstance(node, dict):
+        return None
+    if (line := node.get("listItemViewModel")) is not None:
+        sources = (line.get("leadingImage") or {}).get("sources") or []
+        if not any(
+            (s.get("clientResource") or {}).get("imageName") == icon for s in sources
+        ):
+            return None
+        return (
+            line.get("rendererContext", {})
+            .get("commandContext", {})
+            .get("onTap", {})
+            .get("innertubeCommand", {})
+            .get("feedbackEndpoint", {})
+            .get("feedbackToken")
+        )
+    return next((t for c in node.values() if (t := _menu_token(c, icon))), None)
+
+
 def _chip_token(node: Any, name: str) -> str | None:
     """Return the token that reads the home feed through the filter named so."""
     if isinstance(node, list):
@@ -758,6 +834,9 @@ def _feed_item(lockup: dict[str, Any]) -> FeedItem | None:
         percent=percent,
         start=_start(watch),
         music=music,
+        # The menu's icons, not its words: those follow the account's language.
+        dismiss=_menu_token(lockup.get("metadata"), "HIDE"),
+        dismiss_channel=_menu_token(lockup.get("metadata"), "REMOVE"),
     )
 
 

@@ -58,6 +58,8 @@ class YouTubeHomeFeedSensor(YouTubeAccountEntity, SensorEntity):
             "shorts_hidden": data.shorts_hidden,
             # The feed has another page: the card shows "More videos".
             "more": data.more is not None,
+            # The last read failed, so this is an older list.
+            "read_failed": self.coordinator.read_failed,
             # The Configure option, so the feed card can say how often it reads.
             "min_refresh_minutes": round(
                 self.coordinator.min_refresh.total_seconds() / 60

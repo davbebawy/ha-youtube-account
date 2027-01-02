@@ -130,6 +130,10 @@ class Panel:
     @callback
     def async_connect(self, send: Callable[[dict[str, Any]], None]) -> CALLBACK_TYPE:
         """Take a new subscription; return the function that ends it."""
+        if self.connected:
+            self._hold_place()
+        # The time away does not count as played.
+        self.updated_at = dt_util.utcnow()
         self._send = send
         # It tells its part anew; the old one may have ended meanwhile.
         self.state["sync"] = ""
@@ -142,10 +146,22 @@ class Panel:
         def disconnect() -> None:
             # A panel that came back first has replaced this one.
             if self._send is send:
+                self._hold_place()
                 self._send = None
                 self._changed()
 
         return disconnect
+
+    @callback
+    def _hold_place(self) -> None:
+        """Move the reported place to now; what the panel does next is not known."""
+        state = self.state
+        if state["status"] != "playing" or self.updated_at is None:
+            return
+        played = (dt_util.utcnow() - self.updated_at).total_seconds() * state["speed"]
+        place = state["position"] + played
+        state["position"] = min(place, state["duration"] or place)
+        self.updated_at = dt_util.utcnow()
 
     @callback
     def async_update(self, state: dict[str, Any]) -> None:

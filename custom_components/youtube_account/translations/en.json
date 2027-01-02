@@ -93,6 +93,15 @@
     },
     "already_in_sync": {
       "message": "It plays here already, in sync."
+    },
+    "undo_late": {
+      "message": "Too late to undo."
+    },
+    "no_dismissal": {
+      "message": "YouTube gives no such choice for {video_id}. It must be on the home feed or the music feed."
+    },
+    "dismiss_failed": {
+      "message": "YouTube did not take it: {error}"
     }
   },
   "device": {
@@ -148,6 +157,10 @@
         "enqueue": {
           "name": "Enqueue",
           "description": "Play now (default), play next, add to the queue, or replace the queue."
+        },
+        "undo_id": {
+          "name": "Undo id",
+          "description": "Any text of your own. The Undo action with the same id, within 30 seconds, brings back the video this replaced."
         }
       }
     },
@@ -200,6 +213,10 @@
         "video": {
           "name": "Video",
           "description": "A YouTube video id or link."
+        },
+        "undo_id": {
+          "name": "Undo id",
+          "description": "Any text of your own. The change then waits 5 seconds, and the Undo action with the same id stops it."
         }
       }
     },
@@ -238,6 +255,10 @@
         "min_percent": {
           "name": "Watched at least",
           "description": "Removes every video in the last read Watch Later list watched this far or more."
+        },
+        "undo_id": {
+          "name": "Undo id",
+          "description": "Any text of your own. The change then waits 5 seconds, and the Undo action with the same id stops it."
         }
       }
     },
@@ -254,6 +275,40 @@
           "description": "The YouTube on TV or panel player to go on with."
         }
       }
+    },
+    "not_interested": {
+      "name": "Not interested",
+      "description": "Tells YouTube a video on the home feed is not interesting, or that its channel should not be recommended, and drops it from the feed.",
+      "fields": {
+        "video": {
+          "name": "Video",
+          "description": "The id or link of a video on the home feed or the music feed."
+        },
+        "channel": {
+          "name": "The whole channel",
+          "description": "Do not recommend the video's channel."
+        },
+        "undo_id": {
+          "name": "Undo id",
+          "description": "Any text of your own. The change then waits 5 seconds, and the Undo action with the same id stops it."
+        }
+      }
+    },
+    "undo": {
+      "name": "Undo",
+      "description": "Stops a change that still waits, or brings back the video a Play replaced.",
+      "fields": {
+        "undo_id": {
+          "name": "Undo id",
+          "description": "The id given to the action to undo."
+        }
+      }
+    }
+  },
+  "issues": {
+    "page_changed": {
+      "title": "YouTube changed its pages",
+      "description": "Home Assistant can open YouTube, but cannot find the videos on the page any more: {error}. The last lists stay. Update the YouTube Account integration; this goes away with the next read that works."
     }
   }
 }

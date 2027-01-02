@@ -6,6 +6,7 @@ on TV player or on a wall panel, whose player this integration makes (panel.py).
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
@@ -13,7 +14,7 @@ from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
-from homeassistant.loader import async_get_integration
+from homeassistant.util.hass_dict import HassKey
 
 from .const import DOMAIN
 from .coordinator import YouTubeAccountCoordinator, cache_store
@@ -35,6 +36,8 @@ PLATFORMS: list[Platform] = [
 # dashboard, so there's no resource to add by hand.
 CARD_URL = f"/{DOMAIN}/youtube-feed-card.js"
 CARD_PATH = Path(__file__).parent / "frontend" / "youtube-feed-card.js"
+# The card's address as dashboards load it now.
+DATA_CARD: HassKey[str] = HassKey(f"{DOMAIN}_card")
 
 type YouTubeAccountConfigEntry = ConfigEntry[YouTubeAccountCoordinator]
 
@@ -53,7 +56,6 @@ async def _async_register_card(hass: HomeAssistant) -> None:
     # Imported here: tests run without the frontend.
     from homeassistant.components.frontend import (  # noqa: PLC0415
         DATA_EXTRA_MODULE_URL,
-        add_extra_js_url,
     )
     from homeassistant.components.http import StaticPathConfig  # noqa: PLC0415
 
@@ -62,9 +64,32 @@ async def _async_register_card(hass: HomeAssistant) -> None:
     await hass.http.async_register_static_paths(
         [StaticPathConfig(CARD_URL, str(CARD_PATH), cache_headers=False)]
     )
-    # The version in the URL makes browsers fetch the card again after an update.
-    integration = await async_get_integration(hass, DOMAIN)
-    add_extra_js_url(hass, f"{CARD_URL}?v={integration.version}")
+    hass.data[DATA_CARD] = ""
+    await _async_address_card(hass)
+
+
+async def _async_address_card(hass: HomeAssistant) -> None:
+    """Point dashboards at the card file as it is now.
+
+    Its address holds the content's hash, so browsers fetch a changed file and
+    only that. Done at each setup of the entry too: a reload brings in a new
+    card without a restart.
+    """
+    from homeassistant.components.frontend import (  # noqa: PLC0415
+        add_extra_js_url,
+        remove_extra_js_url,
+    )
+
+    if (old := hass.data.get(DATA_CARD)) is None:
+        return
+    content = await hass.async_add_executor_job(CARD_PATH.read_bytes)
+    url = f"{CARD_URL}?v={hashlib.sha256(content).hexdigest()[:12]}"
+    if url == old:
+        return
+    if old:
+        remove_extra_js_url(hass, old)
+    add_extra_js_url(hass, url)
+    hass.data[DATA_CARD] = url
 
 
 async def async_setup_entry(
@@ -72,12 +97,21 @@ async def async_setup_entry(
 ) -> bool:
     """Set up the account from a config entry."""
     account = YouTubeAccountCoordinator(hass, entry)
-    if not await account.async_load_cache():
+    fresh = await account.async_load_cache()
+    if account.data is None:
         await account.async_config_entry_first_refresh()
+        fresh = True
     entry.runtime_data = account
     entry.async_on_unload(account.async_follow_tvs())
     entry.async_on_unload(await account.follow.async_start())
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if not fresh:
+        # In the background: the lists and the wall panels' players are there
+        # meanwhile, and stay when YouTube cannot be read.
+        entry.async_create_background_task(
+            hass, account.async_read_old_cache(), f"{DOMAIN} first read"
+        )
+    await _async_address_card(hass)
     return True
 
 

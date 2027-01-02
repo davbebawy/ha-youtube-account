@@ -8,6 +8,7 @@ separated video ids. Any other player gets the youtube.com link.
 
 from __future__ import annotations
 
+import contextlib
 from datetime import timedelta
 
 from homeassistant.components.media_player import MediaClass, MediaType
@@ -19,6 +20,7 @@ from homeassistant.components.media_source import (
     Unresolvable,
 )
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 
 from . import youtube
@@ -92,7 +94,9 @@ class YouTubeAccountMediaSource(MediaSource):
         """Show the two lists, or the items of one."""
         account = self._account()
         if item.identifier in (FEED, WATCH_LATER):
-            await account.async_refresh_if_older(FEED_BROWSE_MAX_AGE)
+            # The last lists show when YouTube cannot be read.
+            with contextlib.suppress(HomeAssistantError):
+                await account.async_refresh_if_older(FEED_BROWSE_MAX_AGE)
         if item.identifier == FEED:
             return self._directory(FEED, "Home feed", self._feed(account))
         if item.identifier == WATCH_LATER:

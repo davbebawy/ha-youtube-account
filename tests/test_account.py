@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 import threading
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 from freezegun.api import FrozenDateTimeFactory
@@ -16,7 +18,12 @@ from pytest_homeassistant_custom_component.common import (
 )
 import voluptuous as vol
 
-from custom_components.youtube_account import youtube
+from custom_components.youtube_account import (
+    DATA_CARD,
+    _async_address_card,
+    undo,
+    youtube,
+)
 from custom_components.youtube_account.const import (
     ACCOUNT_UNIQUE_ID,
     CONF_COOKIES,
@@ -30,7 +37,11 @@ from homeassistant.const import ATTR_ENTITY_ID
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import (
+    device_registry as dr,
+    entity_registry as er,
+    issue_registry as ir,
+)
 
 from .conftest import (
     COOKIES,
@@ -296,7 +307,7 @@ async def test_restart_uses_fresh_cache(
     # Older than the 15 minute default: the start reads YouTube.
     freezer.tick(600)
     assert await hass.config_entries.async_reload(init_account.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     assert mock_fetch.call_count == 2
 
 
@@ -324,7 +335,8 @@ async def test_signed_out_starts_reauth(
     hass: HomeAssistant, init_account: MockConfigEntry, mock_fetch: MagicMock
 ) -> None:
     mock_fetch.side_effect = youtube.SignedOut
-    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
     await hass.async_block_till_done()
     assert hass.states.get(SIGNED_IN_ID).state == "off"
     assert hass.states.get(REFRESH_ID).state != "unavailable"
@@ -361,10 +373,167 @@ async def test_feed_error_keeps_last_items(
     hass: HomeAssistant, init_account: MockConfigEntry, mock_fetch: MagicMock
 ) -> None:
     mock_fetch.side_effect = youtube.YouTubeError("down")
-    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    with pytest.raises(HomeAssistantError, match="down"):
+        await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
     await hass.async_block_till_done()
-    assert hass.states.get(FEED_ID).state == "unavailable"
+    feed = hass.states.get(FEED_ID)
+    assert (feed.state, feed.attributes["read_failed"]) == ("2", True)
+    assert hass.states.get(WATCH_LATER_ID).state == "3"
     assert hass.states.get(SIGNED_IN_ID).state == "on"
+    assert not ir.async_get(hass).issues
+    # Watch Later read again says nothing about the feed.
+    await init_account.runtime_data.async_refresh_watch_later()
+    assert hass.states.get(FEED_ID).attributes["read_failed"] is True
+    mock_fetch.side_effect = None
+    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    assert hass.states.get(FEED_ID).attributes["read_failed"] is False
+
+
+async def test_changed_page_makes_a_repair(
+    hass: HomeAssistant,
+    init_account: MockConfigEntry,
+    mock_fetch: MagicMock,
+    mock_watch_later: MagicMock,
+) -> None:
+    issues = ir.async_get(hass).issues
+    works = mock_watch_later.side_effect
+    mock_watch_later.side_effect = youtube.PageChanged("no videos")
+    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    assert set(issues) == {(DOMAIN, "page_changed_watch_later")}
+    assert hass.states.get(WATCH_LATER_ID).state == "3"
+    mock_watch_later.side_effect = works
+    mock_fetch.side_effect = youtube.PageChanged("no videos")
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    assert (DOMAIN, "page_changed_home_feed") in issues
+    mock_fetch.side_effect = None
+    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    assert not issues
+
+
+async def test_old_cache_while_youtube_is_down(
+    hass: HomeAssistant,
+    init_account: MockConfigEntry,
+    mock_fetch: MagicMock,
+    freezer: FrozenDateTimeFactory,
+) -> None:
+    """A start long after the last read, with no internet: the lists are there."""
+    assert await hass.config_entries.async_unload(init_account.entry_id)
+    freezer.tick(timedelta(days=1))
+    mock_fetch.side_effect = youtube.YouTubeError("down")
+    assert await hass.config_entries.async_setup(init_account.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert init_account.state is ConfigEntryState.LOADED
+    feed = hass.states.get(FEED_ID)
+    assert (feed.state, feed.attributes["read_failed"]) == ("2", True)
+
+
+async def test_card_address_follows_its_content(
+    hass: HomeAssistant, tmp_path: Path
+) -> None:
+    card = tmp_path / "card.js"
+    card.write_text("one")
+    added, removed = MagicMock(), MagicMock()
+    hass.data[DATA_CARD] = ""
+    with (
+        patch("custom_components.youtube_account.CARD_PATH", card),
+        patch("homeassistant.components.frontend.add_extra_js_url", added),
+        patch("homeassistant.components.frontend.remove_extra_js_url", removed),
+    ):
+        await _async_address_card(hass)
+        await _async_address_card(hass)
+        first = hass.data[DATA_CARD]
+        assert [c.args for c in added.call_args_list] == [(hass, first)]
+        removed.assert_not_called()
+        card.write_text("two")
+        await _async_address_card(hass)
+    assert hass.data[DATA_CARD] != first
+    removed.assert_called_once_with(hass, first)
+
+
+async def _undo_while(hass: HomeAssistant, service: str, data: dict[str, Any]) -> None:
+    """Call an action with an undo id and undo it while it waits."""
+    held = hass.async_create_task(
+        hass.services.async_call(
+            DOMAIN, service, {**data, "undo_id": "u"}, blocking=True
+        )
+    )
+    await asyncio.sleep(0)
+    await hass.services.async_call(DOMAIN, "undo", {"undo_id": "u"}, blocking=True)
+    await held
+
+
+async def test_undo_stops_account_changes(
+    hass: HomeAssistant, init_account: MockConfigEntry
+) -> None:
+    init_account.runtime_data.async_set_updated_data(
+        replace(
+            init_account.runtime_data.data,
+            items=(replace(FEED[0], dismiss="t1"),),
+        )
+    )
+    video = {"video": "OmmaHKzxtVw"}
+    with (
+        patch.object(youtube, "mark_watched") as mark,
+        patch.object(youtube, "remove_from_watch_later") as remove,
+        patch.object(youtube, "send_feedback") as feedback,
+    ):
+        await _undo_while(hass, "mark_watched", video)
+        await _undo_while(hass, "remove_from_watch_later", {"videos": [A]})
+        await _undo_while(hass, "not_interested", video)
+    assert not (mark.called or remove.called or feedback.called)
+    with pytest.raises(ServiceValidationError, match="Too late"):
+        await hass.services.async_call(DOMAIN, "undo", {"undo_id": "u"}, blocking=True)
+
+
+async def test_without_undo_the_change_is_made(
+    hass: HomeAssistant, init_account: MockConfigEntry
+) -> None:
+    with (
+        patch.object(undo, "UNDO_WAIT", 0),
+        patch.object(youtube, "mark_watched", return_value=REFRESHED) as mark,
+    ):
+        await hass.services.async_call(
+            DOMAIN,
+            "mark_watched",
+            {"video": "OmmaHKzxtVw", "undo_id": "u"},
+            blocking=True,
+        )
+    assert mark.called
+
+
+@pytest.mark.parametrize(
+    ("channel", "token", "left"),
+    [(False, "t1", ["samechannel", "RDqyUPz6_TciY"]), (True, "c1", ["RDqyUPz6_TciY"])],
+)
+async def test_not_interested(
+    hass: HomeAssistant,
+    init_account: MockConfigEntry,
+    mock_fetch: MagicMock,
+    channel: bool,
+    token: str,
+    left: list[str],
+) -> None:
+    feed = [
+        replace(FEED[0], dismiss="t1", dismiss_channel="c1"),
+        replace(FEED[0], id="samechannel"),
+        FEED[1],
+    ]
+    mock_fetch.return_value = (feed, REFRESHED, 0, None)
+    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    item = hass.states.get(FEED_ID).attributes["items"][0]
+    assert (item["dismiss"], item["dismiss_channel"]) == (True, True)
+    data = {"video": "OmmaHKzxtVw", "channel": channel}
+    with patch.object(
+        youtube, "send_feedback", return_value=(None, REFRESHED)
+    ) as feedback:
+        await hass.services.async_call(DOMAIN, "not_interested", data, blocking=True)
+    feedback.assert_called_once_with(REFRESHED, token)
+    # A read that still has them leaves them out too.
+    await hass.services.async_call(DOMAIN, "refresh_feed", {}, blocking=True)
+    assert [i["id"] for i in hass.states.get(FEED_ID).attributes["items"]] == left
+    with pytest.raises(HomeAssistantError, match="no such choice"):
+        await hass.services.async_call(DOMAIN, "not_interested", data, blocking=True)
 
 
 async def test_mark_watched(
@@ -689,3 +858,13 @@ async def test_account_diagnostics_redact(
     assert result["entry"]["data"][CONF_COOKIES] == "**REDACTED**"
     assert result["feed_items"] == 2
     assert result["watch_later_items"] == 3
+
+
+async def test_save_keeps_the_list_when_it_reads_wrong(
+    hass: HomeAssistant, init_account: MockConfigEntry
+) -> None:
+    with patch.object(youtube, "add_to_watch_later", return_value=([], REFRESHED)):
+        await hass.services.async_call(
+            DOMAIN, "add_to_watch_later", {"video": "OmmaHKzxtVw"}, blocking=True
+        )
+    assert hass.states.get(WATCH_LATER_ID).state == "3"

@@ -52,6 +52,12 @@
     },
     "move": {
       "service": "mdi:cast-connected"
+    },
+    "not_interested": {
+      "service": "mdi:eye-off"
+    },
+    "undo": {
+      "service": "mdi:undo"
     }
   }
 }
